@@ -5,6 +5,12 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#fbf8f1">
 <meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Stufa">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>Stufa camera</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&display=swap" rel="stylesheet">
@@ -37,8 +43,8 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system
 .chip{background:var(--card);border-radius:99px;padding:7px 14px;font-size:14px;font-weight:500;box-shadow:0 2px 8px #0001}
 .chip.heat{color:#c4601d}
 .sheet{background:var(--bg);border-radius:26px 26px 0 0;margin-top:-22px;position:relative;padding:22px 18px 0}
-.seg{display:grid;grid-template-columns:1fr 1fr 1fr;border:1.5px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
-.seg button{border:0;background:none;font:inherit;font-weight:500;padding:12px;color:var(--mute);min-height:44px}
+.seg{display:grid;grid-template-columns:repeat(4,1fr);border:1.5px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
+.seg button{border:0;background:none;font:inherit;font-weight:500;padding:12px 4px;font-size:15px;color:var(--mute);min-height:44px}
 .seg button.sel{background:var(--olive);color:#fff;border-radius:12px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:6px}
 .row .p{font-size:18px;font-weight:500}
@@ -118,7 +124,7 @@ input[type=number].sm{width:6em}
  </header>
 
  <main class="sheet">
-  <div class="seg" role="tablist"><button class="sel" id="tModes" role="tab">Modalità</button><button id="tProg" role="tab">Programma</button><button id="tStor" role="tab">Storico</button></div>
+  <div class="seg" role="tablist"><button class="sel" id="tModes" role="tab">Modalità</button><button id="tProg" role="tab">Programma</button><button id="tStor" role="tab">Storico</button><button id="tSys" role="tab">Sistema</button></div>
 
   <section id="vModes">
    <div class="row"><span class="p" id="follow">Programma</span><button class="btn" id="bSost">Sostituisci</button></div>
@@ -145,6 +151,15 @@ input[type=number].sm{width:6em}
     <div class="leg"><span><i style="background:var(--c)"></i>Stanza</span><span><i style="background:var(--olive2)"></i>Voluta</span><span><i style="background:#e8743b;opacity:.35;height:10px"></i>Stufa accesa</span></div></div>
    <div class="card"><h3>Consumi</h3><div class="kpi"><div><small>Oggi</small><b id="kOggi">--</b><small id="eOggi"></small></div><div><small>Ieri</small><b id="kIeri">--</b><small id="eIeri"></small></div></div>
     <div class="r" style="margin-top:8px"><small>Prezzo energia</small><span><input type="number" class="sm" id="prezzo" step="0.01" min="0" max="2" aria-label="Prezzo per kWh"> €/kWh</span></div></div>
+   <div class="card"><h3>Questa settimana</h3><div class="kpi"><div><small>Consumo</small><b id="wK">--</b><small id="wE"></small></div><div><small>Settimana scorsa</small><b id="wPK">--</b><small id="wPE"></small></div></div>
+    <p class="note" id="wT" style="margin:8px 0 0"></p></div>
+  </section>
+
+  <section id="vSys" hidden>
+   <div class="card"><h3>Stato ESP32</h3><div id="diag"><small>In attesa dei dati (arrivano ogni minuto)</small></div></div>
+   <div class="card"><h3>Firmware</h3><div id="upd"><small>--</small></div>
+    <div class="bar"><button class="btn" id="bUpd">Aggiorna firmware</button><button class="btn ghost" id="bVer">Controlla</button></div></div>
+   <div class="card"><div class="r"><div><h3>Riavvio</h3><small>Riavvia l'ESP32 da remoto (circa 30 secondi)</small></div><button class="btn ghost" id="bRst">Riavvia</button></div></div>
   </section>
 
   <details class="settings" id="set">
@@ -256,9 +271,25 @@ function render(){
  let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}
  const kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €';
  $('kOggi').textContent=kw(c.oggi_kwh);$('eOggi').textContent=eu(c.oggi_eur);$('kIeri').textContent=kw(c.ieri_kwh);$('eIeri').textContent=eu(c.ieri_eur);
+ renderSys();
  if(!$('vStor').hidden)renderChart();
  if(!document.activeElement||document.activeElement.type!=='range')renderModes();
  renderGrid();
+}
+function dur(s){s=+s||0;const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} g ${h} h`:h?`${h} h ${m} min`:`${m} min`}
+function renderSys(){
+ let d=null;try{d=JSON.parse(st.diag||'null')}catch(e){}
+ if(d){const ok=v=>v?'ok':'non risponde',sig=r=>r==null?'--':r+' dBm ('+(r>-60?'ottimo':r>-70?'buono':r>-80?'debole':'scarso')+')';
+  const rows=[['Versione',d.ver],['Acceso da',dur(d.uptime_s)],['Ultimo riavvio',d.reset],['Segnale Wi-Fi',sig(d.rssi)],['Indirizzo',d.ip],['Stufa Mill',ok(d.mill_ok)],['DIRIGERA',ok(d.dirigera_ok)],['Memoria libera',d.heap_free!=null?Math.round(d.heap_free/1024)+' KB (min '+Math.round((d.heap_min||0)/1024)+' KB)':'--'],['Riconnessioni MQTT',d.mqtt_reconnects],['Ultimo errore',d.last_err?d.last_err+(d.last_err_age_s!=null?' ('+dur(d.last_err_age_s)+' fa)':''):'nessuno']];
+  $('diag').innerHTML=rows.map(([k,v])=>`<div class="r" style="min-height:30px"><small>${k}</small><span>${esc(v??'--')}</span></div>`).join('')}
+ let u=null;try{u=JSON.parse(st.aggiornamento||'null')}catch(e){}
+ if(u){const nuova=u.ver_disponibile&&u.ver_disponibile!==u.ver_installata;
+  $('upd').innerHTML=`<div class="r" style="min-height:30px"><small>Installata</small><span>${esc(u.ver_installata||'--')}</span></div><div class="r" style="min-height:30px"><small>Disponibile</small><span>${esc(u.ver_disponibile||'--')}</span></div><div class="r" style="min-height:30px"><small>Stato</small><span>${esc(u.stato==='in_corso'?'aggiornamento in corso…':u.stato||'--')}</span></div>`;
+  $('bUpd').disabled=!nuova||u.stato==='in_corso';$('bUpd').textContent=nuova?'Aggiorna a '+u.ver_disponibile:'Già aggiornato'}
+ let w=null;try{w=JSON.parse(st.settimana||'null')}catch(e){}
+ if(w){const kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €',t=v=>v==null?'--':fmt(+v)+' °C';
+  $('wK').textContent=kw(w.kwh);$('wE').textContent=eu(w.eur);$('wPK').textContent=kw(w.prec_kwh);$('wPE').textContent=eu(w.prec_eur);
+  $('wT').textContent=`Stufa accesa ${w.ore_scalda!=null?(+w.ore_scalda).toFixed(1).replace('.',','):'--'} h · media ${t(w.t_media)} · min ${t(w.t_min)} · max ${t(w.t_max)}. Resoconto su Telegram ogni domenica alle 20.`}
 }
 function setConn(cls,txt){const c=$('conn');c.className='dot '+cls;c.lastElementChild.textContent=txt}
 function pub(t,v){if(!cli||!cli.connected){toast('Non collegato');return}cli.publish(base+'/'+t,String(v));}
@@ -302,7 +333,13 @@ $('bSost').addEventListener('click',()=>$('dlg').showModal());
 $('close').addEventListener('click',()=>$('dlg').close());
 $('pick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;pub('set/modo',b.dataset.m);$('dlg').close()});
 $('bAuto').addEventListener('click',()=>pub('set/auto',st.auto==='off'?'on':'off'));
-const TABS=[['tModes','vModes'],['tProg','vProg'],['tStor','vStor']];
+function conferma(btn,fn){if(btn.dataset.c){clearTimeout(+btn.dataset.c);delete btn.dataset.c;btn.textContent=btn.dataset.t;fn();return}
+ btn.dataset.t=btn.textContent;btn.textContent='Tocca ancora per confermare';btn.dataset.c=setTimeout(()=>{btn.textContent=btn.dataset.t;delete btn.dataset.c},4000)}
+$('bRst').addEventListener('click',e=>conferma(e.currentTarget,()=>pub('cmd','riavvia')));
+$('bUpd').addEventListener('click',e=>conferma(e.currentTarget,()=>pub('cmd','aggiorna')));
+if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+$('bVer').addEventListener('click',()=>{pub('cmd','versione');toast('Controllo in corso…')});
+const TABS=[['tModes','vModes'],['tProg','vProg'],['tStor','vStor'],['tSys','vSys']];
 TABS.forEach(([t,v])=>$(t).addEventListener('click',()=>{TABS.forEach(([t2,v2])=>{$(v2).hidden=v2!==v;$(t2).classList.toggle('sel',t2===t)});if(v==='vStor')renderChart()}));
 // programma: modifica
 let edit=null;
