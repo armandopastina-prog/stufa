@@ -134,6 +134,8 @@ input[type=number].sm{width:6em}
     <div class="r"><small id="vacTxt">Non attiva</small><span><input type="date" id="vacData" aria-label="Ultimo giorno di vacanza"> <button class="btn" id="bVac">Attiva</button></span></div>
     <div class="r"><small>Antigelo durante la vacanza</small><span><input type="number" class="sm" id="antig" step="0.5" min="5" max="15" aria-label="Antigelo"> °C</span></div></div>
    <div class="card"><div class="r"><div><h3>Avvio anticipato</h3><small id="antTxt">La stanza è già calda all'inizio della fascia</small></div><label class="sw"><input type="checkbox" id="swAnt" aria-label="Avvio anticipato"><i></i></label></div></div>
+   <div class="card"><div class="r"><div><h3>Fuori casa automatico</h3><small id="presTxt">Assente quando esci, programma quando torni</small></div><label class="sw"><input type="checkbox" id="swPres" aria-label="Fuori casa automatico"><i></i></label></div>
+    <div class="r"><small>Imposta a mano</small><span><button class="btn ghost" id="bFuori">Sono fuori</button> <button class="btn ghost" id="bCasa">Sono a casa</button></span></div></div>
    <div class="card"><div class="r"><div><h3>Finestra aperta</h3><small id="finTxt">Pausa di 20 minuti se la temperatura crolla</small></div><label class="sw"><input type="checkbox" id="swFin" aria-label="Rilevamento finestra aperta"><i></i></label></div></div>
    <div class="card"><div class="r"><div><h3>Avviso freddo</h3><small>Messaggio Telegram se la camera scende sotto</small></div><span><input type="number" class="sm" id="allMin" step="0.5" min="5" max="25" aria-label="Soglia avviso"> °C</span></div></div>
    <div class="row" style="border:0;margin-top:14px"><span>Controllo automatico</span><button class="btn ghost" id="bAuto">--</button></div>
@@ -265,6 +267,10 @@ function render(){
  if(ae!==$('antig')&&st.antigelo)$('antig').value=st.antigelo;
  if(ae!==$('allMin')&&st.allarme_min)$('allMin').value=st.allarme_min;
  if(ae!==$('prezzo')){let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}if(c.prezzo!=null)$('prezzo').value=c.prezzo}
+ $('swPres').checked=st.presenza_on!=='off';
+ const fuori=st.presenza==='fuori';
+ $('presTxt').textContent=st.presenza_on==='off'?'Disattivato: la stufa ignora uscite e rientri':fuori?'Sei fuori casa: stufa in Assente finché non torni':'Sei a casa: la stufa segue il programma';
+ $('bFuori').disabled=fuori;$('bCasa').disabled=!fuori;
  $('swAnt').checked=st.anticipo!=='off';$('swFin').checked=st.finestra_on!=='off';
  $('antTxt').textContent=st.velocita?`La stanza si scalda di circa ${fmt(num(st.velocita))} °C all'ora`:'La stanza è già calda all\'inizio della fascia';
  $('finTxt').textContent=st.finestra==='1'?'Finestra aperta rilevata: stufa in pausa':'Pausa di 20 minuti se la temperatura crolla';
@@ -369,6 +375,9 @@ $('allMin').addEventListener('change',()=>{const v=+$('allMin').value;if(v>=5&&v
 $('prezzo').addEventListener('change',()=>{const v=+$('prezzo').value;if(v>=0&&v<=2)pub('set/prezzo',v.toFixed(2))});
 $('swAnt').addEventListener('change',()=>pub('set/anticipo',$('swAnt').checked?'on':'off'));
 $('swFin').addEventListener('change',()=>pub('set/finestra_on',$('swFin').checked?'on':'off'));
+$('swPres').addEventListener('change',()=>pub('set/presenza_on',$('swPres').checked?'on':'off'));
+$('bFuori').addEventListener('click',()=>{pub('set/presenza','fuori');toast('Fuori casa: stufa in Assente')});
+$('bCasa').addEventListener('click',()=>{pub('set/presenza','casa');toast('A casa: torna il programma')});
 
 {const t=new Date();$('vacData').min=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0')}
 render();connect(cfg);
