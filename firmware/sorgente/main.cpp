@@ -35,7 +35,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.09-r1"
+#define FW_VERSION "2026.12.09-r2"
 
 WebServer server(80);
 Preferences prefs;
@@ -229,6 +229,10 @@ bool finestraOn = true;        // rilevamento finestra aperta
 float allarmeMin = 15.0;       // avviso Telegram sotto questa temperatura
 float prezzo = 0.33;           // euro per kWh
 bool esitoOk = true;           // esito dell'ultimo comando di impostazione
+bool fuoriCasa = false;        // presenza "fuori": Assente finche' non arriva "casa" (salvato in memoria)
+bool presenzaOn = true;        // se off il comando presenza viene salvato ma ignorato nella regolazione
+bool fuoriAttivo() { return fuoriCasa && presenzaOn; }
+bool comandoDaMqtt = false;    // il comando in esecuzione arriva da MQTT (es. automazione del telefono)
 
 // Data di oggi "AAAA-MM-GG", "" se l'ora non e' sincronizzata
 String oggiISO() {
@@ -299,7 +303,7 @@ bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, i
 void aggiornaAnticipo() {
   modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
   char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
-  bool possibile = anticipoOn && attivo && !sostituisci && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+  bool possibile = anticipoOn && attivo && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
                    tempModo(m) > tempModo(att);
   bool prima = anticipoInCorso;
   if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
@@ -314,9 +318,10 @@ void aggiornaAnticipo() {
     Serial.printf("[ANTICIPO] %s\n", anticipoInCorso ? (String(nomeModo(anticipoModo)) + " alle " + hhmm(anticipoOra)).c_str() : "terminato");
 }
 
-// Obiettivo effettivo: vacanza > avvio anticipato > programma/sostituzione
+// Obiettivo effettivo: vacanza > fuori casa > avvio anticipato > programma/sostituzione
 float obiettivo() {
   if (inVacanza()) return antigelo;
+  if (fuoriAttivo()) return tAssente;
   if (anticipoInCorso) return tempModo(anticipoModo);
   return targetAttuale();
 }
@@ -717,6 +722,8 @@ String testoStato() {
   s += "\nTermometro: " + sensorName;
   s += "\nModalità: " + String(nomeModo(modo)) + " " + String(tempModo(modo), 1) + " °C";
   if (sostituisci) s += " (sostituita fino al prossimo cambio)";
+  s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + (presenzaOn ? "" : " (automatica spenta)");
+  if (fuoriAttivo()) s += ": Assente " + String(tAssente, 1) + " °C finché non torni";
   if (inVacanza()) s += "\nVacanza fino al " + dataIt(vacanzaFino) + " compreso: antigelo " + String(antigelo, 1) + " °C";
   if (anticipoInCorso)
     s += "\nAvvio anticipato: già a " + String(tempModo(anticipoModo), 1) + " °C per " + nomeModo(anticipoModo) + " delle " + hhmm(anticipoOra);
@@ -749,6 +756,8 @@ const char *TG_AIUTO =
   "Finestra on/off - pausa se la stanza si raffredda di colpo\n"
   "Prezzo 0.33 - prezzo dell'energia in €/kWh\n"
   "Allarme 15 - avviso se la stanza scende sotto questa temperatura\n"
+  "Fuori / Casa - Assente finché non torni, poi di nuovo il programma\n"
+  "Presenza on / Presenza off - attiva o spegne la presenza automatica\n"
   "Resoconto - resoconto della settimana in corso\n"
   "Diagnostica - stato tecnico dell'ESP32\n"
   "Riavvia - riavvia l'ESP32\n"
@@ -831,6 +840,45 @@ String cmdFinestra(String v) {
   return esito(true, finestraOn ? "Rilevamento finestra aperta attivo." : "Rilevamento finestra aperta disattivato.");
 }
 
+bool mqPresenzaCambiata = false;   // ripubblica subito presenza / presenza_on
+
+// Presenza "fuori" / "casa" (anche dall'automazione del telefono via MQTT, eventualmente retained):
+// si applica solo se diversa da quella attuale, cosi' un messaggio retained non genera avvisi doppi.
+String cmdPresenza(String v) {
+  v.trim(); v.toLowerCase();
+  bool fuori;
+  if (v == "fuori" || v == "esco") fuori = true;
+  else if (v == "casa" || v == "torno") fuori = false;
+  else return esito(false, "Presenza non valida: usa fuori o casa.");
+  if (fuori == fuoriCasa) return esito(true, fuori ? "Già impostato fuori casa." : "Già a casa: la stufa segue il programma.");
+  fuoriCasa = fuori;
+  prefs.putBool("fuori", fuori);
+  if (!fuori) impostaSost(0);   // al rientro: programma normale, senza Sostituisci rimasti
+  ultimoPoll = 0;               // applica subito (ed eventualmente scalda subito)
+  aggiornaAnticipo();
+  mqPresenzaCambiata = true;
+  String r;
+  if (fuori) r = "Sei uscito: stufa in Assente (" + String(tAssente, 1) + " °C) finché non torni.";
+  else {
+    char m = modoAttuale();
+    r = "Bentornato: stufa sul programma (" + String(nomeModo(m)) + ", " + String(tempModo(m), 1) + " °C).";
+  }
+  if (!presenzaOn) r += " (Presenza automatica spenta: salvato ma non usato.)";
+  // se arriva da MQTT (telefono) o dalla pagina web, avvisa su Telegram; da Telegram basta la risposta
+  if (comandoDaMqtt) tgAvvisa(r);
+  return esito(true, r);
+}
+
+String cmdPresenzaOn(String v) {
+  v.trim(); v.toLowerCase();
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  presenzaOn = v == "on";
+  prefs.putBool("presOn", presenzaOn);
+  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
+  return esito(true, presenzaOn ? "Presenza automatica attiva (fuori = Assente finché non torni)."
+                                : "Presenza automatica spenta: i comandi fuori/casa vengono salvati ma ignorati.");
+}
+
 // Porta un comando nella forma "comfort 21": minuscolo, senza "/" iniziale ne' "@nomebot".
 String normalizzaComando(String testo) {
   testo.trim(); testo.toLowerCase();
@@ -884,6 +932,11 @@ String eseguiComando(String testo) {
     return cmdFinestra(valore);
   } else if (parola == "consumi" || parola == "consumo") {
     return testoConsumi();
+  } else if (parola == "fuori" || parola == "casa" || parola == "esco" || parola == "torno") {
+    return cmdPresenza(parola);
+  } else if (parola == "presenza") {
+    if (valore == "on" || valore == "off") return cmdPresenzaOn(valore);
+    return String("Presenza: ") + (fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta") + ".";
   } else if (parola == "diagnostica") {
     return testoDiagnostica();
   } else if (parola == "resoconto") {
@@ -1199,7 +1252,11 @@ void mqPubblicaSeServe() {
   JsonDocument d;
   if (sTemp.length()) d["temperatura"] = serialized(sTemp);
   if (sUmid.length()) d["umidita"] = serialized(sUmid);
-  d["modo"] = nomeModo(modo);
+  const char *sModo = fuoriAttivo() ? "Assente (fuori casa)" : nomeModo(modo);
+  d["modo"] = sModo;
+  d["presenza"] = fuoriCasa ? "fuori" : "casa";
+  d["presenza_on"] = presenzaOn ? "on" : "off";
+  d["fuori_casa"] = fuoriAttivo() ? 1 : 0;
   d["obiettivo"] = serialized(sObiettivo);
   d["stufa"] = stufaBreve();
   d["sostituita"] = sostituisci ? 1 : 0;
@@ -1221,6 +1278,7 @@ void mqPubblicaSeServe() {
   firma += sProg;
   firma += sCons;
 
+  if (mqPresenzaCambiata) { mqPresenzaCambiata = false; mqForzaPubblica = true; }
   if (!mqForzaPubblica && firma == mqFirma && millis() - mqUltimaPubblicazione < 60000UL) return;
   mqForzaPubblica = false;
   mqFirma = firma;
@@ -1231,7 +1289,9 @@ void mqPubblicaSeServe() {
   auto pub = [](const char *nome, const String &v) { mqtt.publish(mqTopic(nome).c_str(), v.c_str(), true); };
   if (sTemp.length()) pub("temperatura", sTemp);
   if (sUmid.length()) pub("umidita", sUmid);
-  pub("modo", nomeModo(modo));
+  pub("modo", sModo);
+  pub("presenza", fuoriCasa ? "fuori" : "casa");
+  pub("presenza_on", presenzaOn ? "on" : "off");
   pub("obiettivo", sObiettivo);
   pub("stufa", stufaBreve());
   pub("sostituita", sostituisci ? "1" : "0");
@@ -1281,7 +1341,15 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   Serial.printf("[MQTT] ricevuto %s\n", t.c_str());
 
   String risposta;
-  if (t == "cmd") risposta = eseguiComando(v);
+  comandoDaMqtt = true;
+  if (t == "set/presenza") {
+    bool prima = fuoriCasa;
+    risposta = cmdPresenza(v);
+    // retained ricevuto di nuovo al ricollegamento, nessun cambio: niente risposta
+    if (esitoOk && prima == fuoriCasa) { comandoDaMqtt = false; return; }
+  }
+  else if (t == "set/presenza_on") risposta = cmdPresenzaOn(v);
+  else if (t == "cmd") risposta = eseguiComando(v);
   else if (t == "set/modo") {
     String m = normalizzaComando(v);
     if (m == "comfort" || m == "sonno" || m == "assente" || m == "programma") risposta = eseguiComando(m);
@@ -1299,7 +1367,8 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/finestra_on") risposta = cmdFinestra(v);
   else if (t == "set/prezzo") risposta = cmdPrezzo(v);
   else if (t == "set/allarme_min") risposta = cmdAllarme(v);
-  else return;
+  else { comandoDaMqtt = false; return; }
+  comandoDaMqtt = false;
   mqRispondi(risposta);
   mqForzaPubblica = true;
 }
@@ -1642,6 +1711,7 @@ void diagJson(JsonDocument &d) {
   d["reset"] = motivoReset();
   d["mill_ok"] = millOk();
   d["dirigera_ok"] = dirigeraOk();
+  d["presenza"] = fuoriCasa ? "fuori" : "casa";
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
@@ -1658,6 +1728,7 @@ String testoDiagnostica() {
   s += "\nAcceso da: " + durataTesto(millis() / 1000UL);
   s += "\nMemoria libera: " + String(ESP.getFreeHeap()) + " byte (minimo " + String(ESP.getMinFreeHeap()) + ")";
   s += "\nUltimo riavvio: " + String(motivoReset());
+  s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta");
   s += "\nStufa Mill: " + String(millOk() ? "ok" : "non risponde");
   s += "\nDIRIGERA: " + String(dirigeraOk() ? "ok" : "non risponde");
   s += "\nMQTT: " + String(!mqAbilitato() ? "non configurato" : mqtt.connected() ? "collegato" : "non collegato") +
@@ -2028,6 +2099,7 @@ void paginaHome() {
                                                 : String("Ora non ancora sincronizzata")) +
          " &middot; " + nomeModo(modo) + " " + String(tempModo(modo), 1) + "&deg;" +
          (sostituisci ? " (sostituita)" : "") + (pc.length() ? "<br>Prossimo cambio: " + pc : String());
+    if (fuoriAttivo()) h += "<br><b>Fuori casa</b>: Assente " + String(tAssente, 1) + "&deg; finch&eacute; non torni";
     if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
     if (anticipoInCorso)
       h += "<br><b>Avvio anticipato</b>: gi&agrave; a " + String(tempModo(anticipoModo), 1) + "&deg; per " + nomeModo(anticipoModo) +
@@ -2050,6 +2122,15 @@ void paginaHome() {
          "<span>Ieri</span><b>" + String(whIeri / 1000.0, 2) + " kWh &middot; " + String(whIeri / 1000.0 * prezzo, 2) + " &euro;</b>"
          "<span>Potenza ora</span><b>" + String(potenzaUtile, 0) + " W</b>"
          "<span>Velocit&agrave; di riscaldamento</span><b>" + String(velocita, 1) + " &deg;C/h</b></div></div>";
+    svuota(false);
+
+    // presenza (fuori casa / a casa)
+    h += String("<form method='post' action='/presenza' class='c'><h3>Presenza</h3><p style='margin:0 0 10px'>") +
+         (fuoriCasa ? "<b>Fuori casa</b>: Assente finch&eacute; non torni." : "<b>A casa</b>: la stufa segue il programma.") +
+         (presenzaOn ? "" : " <small>(presenza automatica spenta: ignorata)</small>") + "</p><div class='r'>" +
+         (fuoriCasa ? "<button name='p' value='casa'>Sono a casa</button>" : "<button name='p' value='fuori'>Esco</button>") +
+         "<button class='sec' name='on' value='" + (presenzaOn ? "off" : "on") + "'>" +
+         (presenzaOn ? "Spegni presenza automatica" : "Attiva presenza automatica") + "</button></div></form>";
     svuota(false);
 
     // vacanza
@@ -2226,6 +2307,14 @@ void setupWeb() {
     b.svuota();
     server.sendContent("");
   });
+  server.on("/presenza", HTTP_POST, []() {
+    comandoDaMqtt = true;   // dalla pagina web: avvisa anche su Telegram
+    if (server.hasArg("p")) cmdPresenza(server.arg("p"));
+    if (server.hasArg("on")) cmdPresenzaOn(server.arg("on"));
+    comandoDaMqtt = false;
+    mqForzaPubblica = true;
+    redirectHome();
+  });
   // diagnostica e settimana in JSON (stessi dati dei topic MQTT "diag" e "settimana")
   server.on("/diag", HTTP_GET, []() {
     JsonDocument d; diagJson(d);
@@ -2292,6 +2381,8 @@ void setup() {
   finestraOn = prefs.getBool("finOn", true);
   prezzo = prefs.getFloat("prezzo", 0.33);
   allarmeMin = prefs.getFloat("allMin", 15.0);
+  fuoriCasa = prefs.getBool("fuori", false);
+  presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
     whOggi = prefs.getDouble("eOggi", 0);
     whIeri = prefs.getDouble("eIeri", 0);
