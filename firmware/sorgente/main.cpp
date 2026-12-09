@@ -1,0 +1,2357 @@
+#include <Arduino.h>
+/*
+  StufaMill - ESP32-WROOM
+  Stufa: Mill Gen4 Panel. La Gen4 espone la stessa API locale della Gen3
+  (/status, /control-status, /operation-mode, /set-temperature).
+  Legge la temperatura del sensore IKEA TIMMERFLOTTE tramite l'hub DIRIGERA
+  (API locale) e accende/spegne la stufa Mill (API locale Gen 3).
+
+  Librerie richieste (Arduino IDE > Gestione librerie):
+    - ArduinoJson (Benoit Blanchon) versione 7.x
+    - PubSubClient (Nick O'Leary) versione 2.8
+  Scheda: "ESP32 Dev Module" (pacchetto esp32 di Espressif, 3.x)
+*/
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebServer.h>
+#include <Preferences.h>
+#include <ArduinoJson.h>
+#include <PubSubClient.h>
+#include <ArduinoOTA.h>
+#include "mbedtls/sha256.h"
+#include "mbedtls/base64.h"
+#include "esp_random.h"
+#include "esp_system.h"
+#include <Update.h>
+// Build pubblica (firmware su GitHub): config senza segreti, che vengono letti dalla memoria dell'ESP32
+#ifdef BUILD_PUBBLICA
+#include "config_pubblico.h"
+#else
+#include "config.h"
+#endif
+#include "ca_aggiorna.h"
+#include <time.h>
+#include <functional>
+
+// Versione del firmware: incrementala a ogni build caricata
+#define FW_VERSION "2026.12.09-r1"
+
+WebServer server(80);
+Preferences prefs;
+
+// ---------------------------------------------------------------- SEGRETI (memoria dell'ESP32, namespace "segreti")
+// Se in config.h c'e' un valore non vuoto lo salva in memoria (solo se diverso); poi usa sempre quello in memoria.
+// Una build compilata con i segreti vuoti continua quindi a funzionare con quelli gia' salvati.
+String wifiSsid, wifiPass, tgToken, mqUser, mqPass, otaPass;
+bool segretiMigrati = false;   // true se all'avvio almeno un valore di config.h e' stato salvato in memoria
+
+void segretiCarica() {
+  Preferences s;
+  s.begin("segreti", false);
+  auto uno = [&s](const char *chiave, const char *compilato, String &dest) {
+    String salvato = s.isKey(chiave) ? s.getString(chiave, "") : "";
+    if (strlen(compilato) && salvato != compilato) { s.putString(chiave, compilato); salvato = compilato; segretiMigrati = true; }
+    dest = salvato;
+  };
+  uno("wifiSsid", WIFI_SSID, wifiSsid);
+  uno("wifiPass", WIFI_PASSWORD, wifiPass);
+  uno("tgToken", TELEGRAM_TOKEN, tgToken);
+  uno("mqUser", MQTT_USER, mqUser);
+  uno("mqPass", MQTT_PASS, mqPass);
+  uno("otaPass", OTA_PASSWORD, otaPass);
+  s.end();
+}
+
+String token;            // token DIRIGERA salvato in memoria
+String sensorId;         // id del TIMMERFLOTTE
+String sensorName;
+const int MAX_SENS = 12;
+String sensIds[MAX_SENS], sensNomi[MAX_SENS];
+float sensTemp[MAX_SENS];
+int nSens = 0;
+// Modalita' come nell'app Mill: C = Comfort, S = Sonno, A = Assente
+float tComfort = 20.0, tSonno = 18.0, tAssente = 18.0;
+
+// Programma settimanale: 0 = Lun ... 6 = Dom. Fasce "HH:MM" + lettera, separate da spazi.
+const char *GIORNI[7] = {"Lun", "Mar", "Mer", "Gio", "Ven", "Sab", "Dom"};
+const char *PROG_FERIALE = "00:00S 06:30C 08:00A 17:30C 21:00S";
+const char *PROG_FESTIVO = "00:00S 09:00A 17:00C 21:00S";
+String prog[7];
+
+// Sostituisci fino al prossimo cambio di fascia (non salvato)
+char sostituisci = 0;
+int sostFascia = -1;
+
+bool oraLocale(struct tm &t) { return getLocalTime(&t, 10); }
+
+String hhmm(int minuti) {
+  char b[6];
+  snprintf(b, sizeof(b), "%02d:%02d", minuti / 60, minuti % 60);
+  return String(b);
+}
+
+// "22:30" -> 1350, -1 se non valido
+int leggiHHMM(const String &s) {
+  if (s.length() < 5 || s[2] != ':') return -1;
+  for (int i : {0, 1, 3, 4}) if (!isDigit(s[i])) return -1;
+  int h = s.substring(0, 2).toInt(), m = s.substring(3, 5).toInt();
+  if (h > 23 || m > 59) return -1;
+  return h * 60 + m;
+}
+
+// Scorre le fasce di un giorno. Ritorna false se il testo non e' valido.
+// Per ogni fascia chiama f(minutoInizio, lettera).
+template <typename F> bool scorriFasce(const String &s, F f) {
+  int i = 0, n = 0, len = s.length();
+  while (i < len) {
+    char c = s[i];
+    if (c == ' ' || c == ',') { i++; continue; }
+    if (i + 6 > len) return false;
+    int m = leggiHHMM(s.substring(i, i + 5));
+    char l = s[i + 5];
+    if (m < 0 || (l != 'C' && l != 'S' && l != 'A')) return false;
+    if (i + 6 < len && s[i + 6] != ' ' && s[i + 6] != ',') return false;
+    f(m, l);
+    n++;
+    i += 6;
+  }
+  return n > 0;
+}
+
+bool progValido(const String &s) { return scorriFasce(s, [](int, char) {}); }
+
+float tempModo(char m) { return m == 'S' ? tSonno : m == 'A' ? tAssente : tComfort; }
+const char *nomeModo(char m) { return m == 'S' ? "Sonno" : m == 'A' ? "Assente" : "Comfort"; }
+
+// Modalita' in vigore nel giorno g al minuto min (cerca all'indietro fino a 7 giorni).
+char modoProgramma(int g, int min, int &fascia, int profondita = 0) {
+  char modo = 0; int inizio = -1;
+  scorriFasce(prog[g], [&](int m, char l) {
+    if (m <= min && m >= inizio) { inizio = m; modo = l; }
+  });
+  if (modo) { fascia = g * 1440 + inizio; return modo; }
+  if (profondita >= 7) { fascia = -1; return 'C'; }
+  return modoProgramma((g + 6) % 7, 24 * 60, fascia, profondita + 1);
+}
+
+// Modalita' attuale (programma o sostituzione). fascia = id della fascia in corso.
+char modoAttuale(int *fasciaOut = nullptr) {
+  struct tm t;
+  int fascia = -1;
+  char modo = 'C';
+  if (oraLocale(t)) {
+    int g = (t.tm_wday + 6) % 7;
+    modo = modoProgramma(g, t.tm_hour * 60 + t.tm_min, fascia);
+    if (sostituisci) {
+      if (fascia == sostFascia) modo = sostituisci;
+      else sostituisci = 0;   // e' iniziata un'altra fascia: torna al programma
+    }
+  } else if (sostituisci) {
+    modo = sostituisci;
+  }
+  if (fasciaOut) *fasciaOut = fascia;
+  return modo;
+}
+
+float targetAttuale() { return tempModo(modoAttuale()); }
+
+// Sostituisci come nell'app Mill: 'C','S','A' fino al prossimo cambio di fascia, 0 = segui il programma
+void impostaSost(char m) {
+  if (m == 'C' || m == 'S' || m == 'A') {
+    int fascia; sostituisci = 0; modoAttuale(&fascia);
+    sostituisci = m; sostFascia = fascia;
+  } else {
+    sostituisci = 0;
+  }
+}
+
+// Prossimo cambio di fascia, es. "Sonno alle 21:00" o "Comfort Mer alle 06:30"
+String prossimoCambio() {
+  struct tm t;
+  if (!oraLocale(t)) return "";
+  int oggi = (t.tm_wday + 6) % 7, adesso = t.tm_hour * 60 + t.tm_min;
+  for (int d = 0; d < 8; d++) {
+    int g = (oggi + d) % 7, migliore = 99999; char l0 = 0;
+    scorriFasce(prog[g], [&](int m, char l) {
+      if ((d > 0 || m > adesso) && m < migliore) { migliore = m; l0 = l; }
+    });
+    if (l0) return String(nomeModo(l0)) + (d == 0 ? "" : d == 1 ? " domani" : String(" ") + GIORNI[g]) + " alle " + hhmm(migliore);
+  }
+  return "";
+}
+bool attivo = true;      // controllo automatico acceso/spento
+
+float tempStanza = NAN;
+float umidita = NAN;
+unsigned long ultimaLettura = 0;   // millis() dell'ultima lettura riuscita
+unsigned long ultimoPoll = 0;
+unsigned long ultimoInvioMill = 0;
+enum StatoStufa { SCONOSCIUTO, RISCALDA, RIPOSO, SICURA, MANUALE, FINESTRA };
+StatoStufa stato = SCONOSCIUTO;
+String ultimoErrore;     // testo dell'ultimo errore mostrato in pagina
+String erroreParte;      // "DIRIGERA", "Mill", "Telegram", "Programma"
+String erroreOra;        // quando e' avvenuto
+unsigned long erroreMs = 0;  // millis() dell'ultimo errore (per la diagnostica)
+
+bool oraLocale(struct tm &t);
+String oraAdesso() {
+  struct tm t;
+  if (oraLocale(t)) {
+    char b[24];
+    snprintf(b, sizeof(b), "%02d/%02d %02d:%02d:%02d", t.tm_mday, t.tm_mon + 1, t.tm_hour, t.tm_min, t.tm_sec);
+    return String(b);
+  }
+  return String(millis() / 1000) + " s dall'avvio";
+}
+
+// Registra un errore. mantieniOra = true: se l'errore in pagina e' gia' della stessa parte, aggiorna solo il testo.
+void segnalaErrore(const char *parte, const String &testo, bool mantieniOra = false) {
+  if (!(mantieniOra && erroreParte == parte && ultimoErrore.length())) { erroreOra = oraAdesso(); erroreMs = millis(); }
+  ultimoErrore = testo;
+  erroreParte = parte;
+  Serial.printf("[ERR %s] %s\n", parte, testo.c_str());
+}
+
+// Una chiamata a questa parte e' andata bene: cancella l'errore se era suo.
+void erroreRisolto(const char *parte) {
+  if (ultimoErrore.length() && erroreParte == parte) {
+    Serial.printf("[OK %s] errore risolto\n", parte);
+    ultimoErrore = ""; erroreParte = ""; erroreOra = "";
+  }
+}
+
+// ---------------------------------------------------------------- VACANZA, AVVIO ANTICIPATO, FINESTRA, CONSUMI
+float antigelo = 7.0;          // obiettivo durante la vacanza
+String vacanzaFino;            // "" = off, altrimenti "AAAA-MM-GG" (ultimo giorno di vacanza, compreso)
+bool anticipoOn = true;        // avvio anticipato
+bool finestraOn = true;        // rilevamento finestra aperta
+float allarmeMin = 15.0;       // avviso Telegram sotto questa temperatura
+float prezzo = 0.33;           // euro per kWh
+bool esitoOk = true;           // esito dell'ultimo comando di impostazione
+
+// Data di oggi "AAAA-MM-GG", "" se l'ora non e' sincronizzata
+String oggiISO() {
+  struct tm t;
+  if (!oraLocale(t)) return "";
+  char b[12];
+  snprintf(b, sizeof(b), "%04d-%02d-%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+  return String(b);
+}
+
+// "2026-12-27" -> "27/12/2026"
+String dataIt(const String &d) { return d.length() == 10 ? d.substring(8) + "/" + d.substring(5, 7) + "/" + d.substring(0, 4) : d; }
+
+// Senza ora sincronizzata la vacanza impostata resta valida.
+bool inVacanza() {
+  if (vacanzaFino.isEmpty()) return false;
+  String oggi = oggiISO();
+  return oggi.isEmpty() || oggi <= vacanzaFino;
+}
+
+// Velocita' di riscaldamento della stanza (°C/ora): media degli ultimi riscaldamenti continui >= 20 minuti
+float velocita = 1.0;
+const int VEL_N = 5;
+float velCampioni[VEL_N];
+int velN = 0;
+unsigned long riscInizio = 0;  // millis() di inizio del riscaldamento in corso
+float riscT0 = NAN;            // temperatura stanza a inizio riscaldamento
+
+void velocitaAggiungi(float v) {
+  v = constrain(v, 0.3f, 5.0f);
+  if (velN == VEL_N) { memmove(velCampioni, velCampioni + 1, sizeof(float) * (VEL_N - 1)); velN--; }
+  velCampioni[velN++] = v;
+  float s = 0;
+  for (int i = 0; i < velN; i++) s += velCampioni[i];
+  velocita = s / velN;
+  prefs.putBytes("velS", velCampioni, sizeof(float) * velN);
+}
+
+// Avvio anticipato: usa gia' la temperatura della prossima fascia se serve tempo per raggiungerla
+bool anticipoInCorso = false;
+long anticipoId = -1;          // fascia futura (giorno*1440 + minuto) per cui e' iniziato
+char anticipoModo = 0;
+int anticipoOra = 0;           // minuto del giorno in cui inizia quella fascia
+
+// Prossima fascia con modalita' diversa da quella del programma in vigore.
+bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, int &oraInizio) {
+  struct tm t;
+  if (!oraLocale(t)) return false;
+  int oggi = (t.tm_wday + 6) % 7, adesso = t.tm_hour * 60 + t.tm_min, f;
+  attuale = modoProgramma(oggi, adesso, f);
+  for (int d = 0; d < 8; d++) {
+    int g = (oggi + d) % 7, ultimo = d == 0 ? adesso : -1;
+    while (true) {
+      int migliore = 99999; char l0 = 0;
+      scorriFasce(prog[g], [&](int m, char l) { if (m > ultimo && m < migliore) { migliore = m; l0 = l; } });
+      if (!l0) break;
+      if (l0 != attuale) {
+        minutiMancanti = d * 1440 + migliore - adesso;
+        modo = l0; id = g * 1440L + migliore; oraInizio = migliore;
+        return true;
+      }
+      ultimo = migliore;
+    }
+  }
+  return false;
+}
+
+void aggiornaAnticipo() {
+  modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
+  char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
+  bool possibile = anticipoOn && attivo && !sostituisci && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+                   tempModo(m) > tempModo(att);
+  bool prima = anticipoInCorso;
+  if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
+  else if (anticipoId == id) anticipoInCorso = true;   // gia' iniziato: resta fino al cambio di fascia
+  else {
+    float diff = tempModo(m) - tempStanza;
+    float minuti = isnan(diff) ? -1 : min(120.0f, diff / velocita * 60.0f);
+    if (diff > 0 && mm <= minuti) { anticipoInCorso = true; anticipoId = id; anticipoModo = m; anticipoOra = ora; }
+    else anticipoInCorso = false;
+  }
+  if (prima != anticipoInCorso)
+    Serial.printf("[ANTICIPO] %s\n", anticipoInCorso ? (String(nomeModo(anticipoModo)) + " alle " + hhmm(anticipoOra)).c_str() : "terminato");
+}
+
+// Obiettivo effettivo: vacanza > avvio anticipato > programma/sostituzione
+float obiettivo() {
+  if (inVacanza()) return antigelo;
+  if (anticipoInCorso) return tempModo(anticipoModo);
+  return targetAttuale();
+}
+
+// Finestra aperta: pausa di 20 minuti se la stanza perde >= 1 °C in 10 minuti
+bool finestraAttiva = false;
+unsigned long finestraInizio = 0;
+const unsigned long FINESTRA_MS = 20 * 60000UL;
+float letture[11];             // letture al minuto (NAN = mancante), le ultime 11
+int lettureIdx = 0;
+
+// Consumi stimati dalla potenza della Mill
+float potenzaMill = 0;         // current_power (W)
+int segnaleMill = -1;          // control_signal (%), -1 se manca
+bool millAccesa = false;       // switched_on
+float potenzaUtile = 0;        // potenza contata in questo momento (W)
+unsigned long millUltimoOk = 0, millUltimaMisura = 0, dgUltimoOk = 0;
+double whOggi = 0, whIeri = 0;
+long eGiorno = 0;              // giorno a cui si riferisce whOggi
+
+void consumiSalva() {
+  prefs.putDouble("eOggi", whOggi);
+  prefs.putDouble("eIeri", whIeri);
+  prefs.putLong("eGiorno", eGiorno);
+}
+
+// ---------------------------------------------------------------- DIRIGERA
+String base64url(const uint8_t *data, size_t len) {
+  unsigned char out[64]; size_t olen = 0;
+  mbedtls_base64_encode(out, sizeof(out), &olen, data, len);
+  String s((char *)out, olen);
+  s.replace("+", "-"); s.replace("/", "_"); s.replace("=", "");
+  return s;
+}
+
+String dirigeraUrl(const String &path) {
+  return String("https://") + DIRIGERA_IP + ":8443/v1" + path;
+}
+
+// Un solo client TLS per l'hub (certificato autofirmato), riusato a ogni chiamata.
+WiFiClientSecure dgClient;
+
+void dgBegin(HTTPClient &http, const String &path) {
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  http.begin(dgClient, dirigeraUrl(path));
+}
+
+// Dopo un errore di rete chiude la connessione: la prossima chiamata ne apre una nuova.
+void dgReset(int rc) { if (rc <= 0) dgClient.stop(); }
+
+// Abbinamento: genera il codice, poi chiede di premere il tasto sull'hub.
+bool abbinaDirigera() {
+  const char *alfabeto = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~";
+  String verifier;
+  for (int i = 0; i < 128; i++) verifier += alfabeto[esp_random() % 66];
+  uint8_t hash[32];
+  mbedtls_sha256((const unsigned char *)verifier.c_str(), verifier.length(), hash, 0);
+  String challenge = base64url(hash, 32);
+
+  HTTPClient http;
+  dgBegin(http, "/oauth/authorize?audience=homesmart.local&response_type=code&code_challenge=" +
+                    challenge + "&code_challenge_method=S256");
+  int rc = http.GET();
+  if (rc != 200) { segnalaErrore("DIRIGERA", "DIRIGERA authorize HTTP " + String(rc)); http.end(); dgReset(rc); return false; }
+  JsonDocument doc; deserializeJson(doc, http.getString()); http.end();
+  String code = doc["code"] | "";
+  if (code.isEmpty()) { segnalaErrore("DIRIGERA", "nessun codice dall'hub"); return false; }
+
+  Serial.println(">>> PREMI ORA IL PULSANTE SUL RETRO DEL DIRIGERA (60 secondi) <<<");
+  for (int i = 0; i < 30; i++) {
+    delay(2000);
+    HTTPClient t;
+    dgBegin(t, "/oauth/token");
+    t.addHeader("Content-Type", "application/x-www-form-urlencoded");
+    String body = "code=" + code + "&name=esp32-stufa&grant_type=authorization_code&code_verifier=" + verifier;
+    int r = t.POST(body);
+    if (r == 200) {
+      JsonDocument d; deserializeJson(d, t.getString()); t.end();
+      token = d["access_token"] | "";
+      if (token.length()) {
+        prefs.putString("token", token);
+        erroreRisolto("DIRIGERA");
+        Serial.println("Abbinamento riuscito.");
+        return true;
+      }
+    }
+    t.end();
+    dgReset(r);
+  }
+  segnalaErrore("DIRIGERA", "tasto dell'hub non premuto in tempo");
+  return false;
+}
+
+// Cerca il sensore di temperatura nell'elenco dispositivi.
+bool trovaSensore() {
+  HTTPClient http; http.useHTTP10(true);   // risposta grande: letta a flusso
+  dgBegin(http, "/devices");
+  http.addHeader("Authorization", "Bearer " + token);
+  int rc = http.GET();
+  if (rc != 200) { segnalaErrore("DIRIGERA", "DIRIGERA devices HTTP " + String(rc)); http.end(); dgReset(rc); return false; }
+
+  JsonDocument filtro;
+  filtro[0]["id"] = true;
+  filtro[0]["attributes"]["customName"] = true;
+  filtro[0]["attributes"]["currentTemperature"] = true;
+  filtro[0]["room"]["name"] = true;
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filtro));
+  http.end();
+  if (e) { segnalaErrore("DIRIGERA", String("JSON devices: ") + e.c_str()); return false; }
+
+  nSens = 0;
+  bool sceltoPresente = false;
+  for (JsonObject d : doc.as<JsonArray>()) {
+    if (d["attributes"]["currentTemperature"].isNull() || nSens >= MAX_SENS) continue;
+    String nome = d["attributes"]["customName"] | "";
+    String stanza = d["room"]["name"] | "";
+    if (stanza.length()) nome += " (" + stanza + ")";
+    sensIds[nSens] = d["id"].as<String>();
+    sensNomi[nSens] = nome;
+    sensTemp[nSens] = d["attributes"]["currentTemperature"].as<float>();
+    if (sensIds[nSens] == sensorId) { sceltoPresente = true; sensorName = nome; }
+    nSens++;
+  }
+  if (nSens == 0) { segnalaErrore("DIRIGERA", "nessun termometro trovato sull'hub"); return false; }
+  dgUltimoOk = millis();
+  erroreRisolto("DIRIGERA");
+  if (!sceltoPresente) {
+    int scelto = 0;
+    for (int i = 0; i < nSens; i++)
+      if (String(SENSOR_NAME).length() && sensNomi[i].startsWith(SENSOR_NAME)) { scelto = i; break; }
+    sensorId = sensIds[scelto];
+    sensorName = sensNomi[scelto];
+    prefs.putString("sensor", sensorId);
+  }
+  Serial.printf("Termometri trovati: %d, in uso: %s\n", nSens, sensorName.c_str());
+  return true;
+}
+
+bool leggiTemperatura() {
+  HTTPClient http; http.useHTTP10(true);
+  dgBegin(http, "/devices/" + sensorId);
+  http.addHeader("Authorization", "Bearer " + token);
+  int rc = http.GET();
+  if (rc == 401) { token = ""; prefs.remove("token"); segnalaErrore("DIRIGERA", "token DIRIGERA rifiutato, rifai l'abbinamento"); http.end(); return false; }
+  if (rc == 404) { sensorId = ""; prefs.remove("sensor"); http.end(); return false; }
+  if (rc != 200) { segnalaErrore("DIRIGERA", "DIRIGERA sensore HTTP " + String(rc)); http.end(); dgReset(rc); return false; }
+
+  JsonDocument filtro;
+  filtro["attributes"]["customName"] = true;
+  filtro["attributes"]["currentTemperature"] = true;
+  filtro["attributes"]["currentRH"] = true;
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filtro));
+  http.end();
+  if (e || doc["attributes"]["currentTemperature"].isNull()) { segnalaErrore("DIRIGERA", "lettura temperatura non valida"); return false; }
+  tempStanza = doc["attributes"]["currentTemperature"].as<float>();
+  umidita = doc["attributes"]["currentRH"] | NAN;
+  ultimaLettura = millis();
+  dgUltimoOk = millis();
+  erroreRisolto("DIRIGERA");
+  return true;
+}
+
+// ---------------------------------------------------------------- MILL
+bool millPost(const char *path, const String &json) {
+  HTTPClient http;
+  http.setConnectTimeout(5000);
+  http.setTimeout(8000);
+  http.begin(String("http://") + MILL_IP + path);
+  http.addHeader("Content-Type", "application/json");
+  int rc = http.POST(json);
+  String risposta = rc > 0 ? http.getString() : "";
+  http.end();
+  // la stufa risponde {"status":"ok"} quando accetta il comando
+  if (rc != 200 || risposta.indexOf("\"ok\"") < 0) {
+    segnalaErrore("Mill", String("Mill ") + path + " HTTP " + rc + " " + risposta);
+    return false;
+  }
+  millUltimoOk = millis();
+  erroreRisolto("Mill");
+  return true;
+}
+
+// Legge potenza e segnale di controllo della Mill (GET /control-status)
+bool millLeggiStato() {
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(4000);
+  http.begin(String("http://") + MILL_IP + "/control-status");
+  int rc = http.GET();
+  String risposta = rc == 200 ? http.getString() : "";
+  http.end();
+  if (rc != 200) { segnalaErrore("Mill", "Mill control-status HTTP " + String(rc), true); return false; }
+  JsonDocument filtro;
+  filtro["current_power"] = true;
+  filtro["control_signal"] = true;
+  filtro["switched_on"] = true;
+  JsonDocument doc;
+  if (deserializeJson(doc, risposta, DeserializationOption::Filter(filtro))) { segnalaErrore("Mill", "control-status non valido", true); return false; }
+  potenzaMill = doc["current_power"] | 0.0f;
+  segnaleMill = doc["control_signal"].isNull() ? -1 : doc["control_signal"].as<int>();
+  millAccesa = doc["switched_on"] | false;
+  millUltimoOk = millis();
+  erroreRisolto("Mill");
+  return true;
+}
+
+bool millImposta(float sp) {
+  if (!millPost("/operation-mode", "{\"mode\":\"Control individually\"}")) return false;
+  return millPost("/set-temperature", "{\"type\":\"Normal\",\"value\":" + String(sp, 1) + "}");
+}
+
+// Stima della velocita' di riscaldamento: un riscaldamento continuo di almeno 20 minuti finito perche'
+// la stanza ha raggiunto l'obiettivo (RISCALDA -> RIPOSO) diventa un campione.
+void cambioStato(StatoStufa da, StatoStufa a) {
+  if (a == RISCALDA) { riscInizio = millis(); riscT0 = tempStanza; return; }
+  if (da == RISCALDA && a == RIPOSO && riscInizio && !isnan(riscT0) && !isnan(tempStanza)) {
+    unsigned long durata = millis() - riscInizio;
+    if (durata >= 20 * 60000UL) {
+      float v = (tempStanza - riscT0) / (durata / 3600000.0f);
+      if (v > 0) {
+        velocitaAggiungi(v);
+        Serial.printf("[VELOCITA] %.2f °C/h in %lu min, media %.2f °C/h\n", v, durata / 60000UL, velocita);
+      }
+    }
+  }
+  riscInizio = 0;
+}
+
+void applica(StatoStufa nuovo) {
+  // Invia solo se cambia lo stato, oppure ogni 10 minuti per sicurezza
+  if (nuovo == stato && millis() - ultimoInvioMill < 600000UL) return;
+  float sp = nuovo == RISCALDA ? MILL_SP_RISCALDA : (nuovo == RIPOSO || nuovo == FINESTRA) ? MILL_SP_RIPOSO : obiettivo();
+  if (millImposta(sp)) {
+    if (nuovo != stato) cambioStato(stato, nuovo);
+    stato = nuovo; ultimoInvioMill = millis();
+  }
+}
+
+// ---------------------------------------------------------------- LOGICA
+void tgAvvisa(const String &testo);
+bool inSicura = false;   // per avvisare su Telegram quando si entra/esce
+
+void ciclo() {
+  if (token.isEmpty()) return;
+  if ((nSens == 0 || sensorId.isEmpty()) && !trovaSensore()) return;
+  bool ok = leggiTemperatura();
+  aggiornaAnticipo();
+
+  if (!attivo) return;
+  bool sensoreScaduto = ultimaLettura == 0 || millis() - ultimaLettura > TIMEOUT_SENSORE_MIN * 60000UL;
+  if (sensoreScaduto != inSicura) {
+    inSicura = sensoreScaduto;
+    tgAvvisa(inSicura ? "Attenzione: termometro non raggiungibile. La stufa passa in modalità sicura e si regola da sola a " +
+                            String(obiettivo(), 1) + " °C."
+                      : "Termometro di nuovo raggiungibile (" + String(tempStanza, 1) + " °C): controllo normale ripristinato.");
+  }
+  if (sensoreScaduto) { applica(SICURA); return; }   // la stufa si regola da sola (ha la precedenza)
+  if (finestraAttiva) { applica(FINESTRA); return; } // finestra aperta: pausa
+  if (!ok) return;
+
+  float ob = obiettivo();
+  if (tempStanza < ob - ISTERESI_BASSA) applica(RISCALDA);
+  else if (tempStanza > ob + ISTERESI_ALTA) applica(RIPOSO);
+  else if (stato == SCONOSCIUTO || stato == SICURA || stato == FINESTRA) applica(RIPOSO);
+  else applica(stato);   // dentro la fascia: mantiene lo stato
+}
+
+// ---------------------------------------------------------------- PAGINA WEB
+const char *nomeStato() {
+  switch (stato) {
+    case RISCALDA: return "sta scaldando";
+    case RIPOSO:   return "in pausa";
+    case SICURA:   return "modalit&agrave; sicura (termometro non raggiungibile)";
+    case MANUALE:  return "controllo automatico spento (programma app Mill)";
+    case FINESTRA: return "in pausa (finestra aperta)";
+    default:       return "in avvio";
+  }
+}
+
+void impostaAttivo(bool on) {
+  attivo = on; prefs.putBool("attivo", attivo);
+  // controllo spento: la stufa torna al suo programma settimanale dell'app Mill
+  if (!attivo) { millPost("/operation-mode", "{\"mode\":\"Weekly program\"}"); stato = MANUALE; }
+  else { stato = SCONOSCIUTO; ultimoPoll = 0; }
+}
+
+// ---------------------------------------------------------------- TELEGRAM
+String tgOwner;              // chat id del proprietario (64 bit, salvato come testo)
+long tgOffset = 0;
+bool tgPronto = false;       // false finche' non sono stati scartati i messaggi vecchi
+unsigned long ultimoTg = 0;
+
+// Un solo client TLS per Telegram, tenuto aperto tra una chiamata e l'altra (keep-alive):
+// niente handshake TLS a ogni poll. Si chiude e si riapre solo dopo un errore.
+WiFiClientSecure tgClient;
+HTTPClient tgHttp;
+int tgFallimenti = 0;               // fallimenti consecutivi
+unsigned long tgPrimoFallimento = 0;
+const int TG_SOGLIA_ERRORE = 5;     // errore in pagina solo dopo 5 fallimenti di fila
+
+String tgUrl(const String &metodo) { return String("https://api.telegram.org/bot") + tgToken + "/" + metodo; }
+
+void tgReset() { tgHttp.end(); tgClient.stop(); }
+
+// Intervallo di polling: 3 s normalmente, piu' lungo se Telegram non risponde.
+unsigned long tgIntervallo() {
+  if (tgFallimenti >= 6) return 30000UL;
+  if (tgFallimenti >= 3) return 10000UL;
+  return TG_SECONDI * 1000UL;
+}
+
+void tgSuccesso() {
+  if (tgFallimenti) Serial.printf("[TG] di nuovo raggiungibile dopo %d tentativi falliti\n", tgFallimenti);
+  tgFallimenti = 0;
+  erroreRisolto("Telegram");
+}
+
+void tgFallito(const char *metodo, int rc) {
+  if (tgFallimenti == 0) tgPrimoFallimento = millis();
+  tgFallimenti++;
+  tgReset();
+  // non stampa l'URL: contiene il token del bot
+  Serial.printf("[TG] %s fallito: %d %s (di fila: %d, heap %u, blocco max %u)\n", metodo, rc,
+                rc < 0 ? HTTPClient::errorToString(rc).c_str() : "", tgFallimenti, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  if (tgFallimenti >= TG_SOGLIA_ERRORE) {
+    unsigned long minuti = (millis() - tgPrimoFallimento) / 60000UL;
+    segnalaErrore("Telegram", "Telegram non raggiungibile da " +
+                                  (minuti < 1 ? String("meno di un minuto") : String(minuti) + (minuti == 1 ? " minuto" : " minuti")) +
+                                  " (" + metodo + " HTTP " + rc + ")", true);
+  }
+}
+
+// Esegue la richiesta sul client condiviso. Ritorna il codice HTTP e, se 200, il corpo in risposta.
+int tgRichiesta(const String &metodo, const String &query, const String *body, String &risposta) {
+  tgHttp.setReuse(true);
+  tgHttp.setConnectTimeout(5000);
+  tgHttp.setTimeout(8000);
+  if (!tgHttp.begin(tgClient, tgUrl(metodo + query))) return HTTPC_ERROR_CONNECTION_REFUSED;
+  int rc;
+  if (body) { tgHttp.addHeader("Content-Type", "application/json"); rc = tgHttp.POST(*body); }
+  else rc = tgHttp.GET();
+  if (rc == 200) risposta = tgHttp.getString();      // legge tutto, cosi' la connessione resta riusabile
+  else if (rc > 0) tgHttp.getString();
+  tgHttp.end();
+  return rc;
+}
+
+bool tgInvia(const String &chat, const String &testo, bool tastiera = true) {
+  JsonDocument d;
+  d["chat_id"] = chat;
+  d["text"] = testo;
+  if (tastiera) {
+    JsonObject rm = d["reply_markup"].to<JsonObject>();
+    JsonArray kb = rm["keyboard"].to<JsonArray>();
+    JsonArray r1 = kb.add<JsonArray>(); r1.add("Stato");
+    JsonArray r2 = kb.add<JsonArray>(); r2.add("Comfort"); r2.add("Sonno"); r2.add("Assente");
+    JsonArray r3 = kb.add<JsonArray>(); r3.add("Programma"); r3.add("Consumi");
+    rm["resize_keyboard"] = true;
+    rm["is_persistent"] = true;
+  }
+  String body, risposta; serializeJson(d, body);
+  int rc = tgRichiesta("sendMessage", "", &body, risposta);
+  // connessione non riuscita o caduta prima dell'invio: il messaggio non e' partito, riprova una volta
+  if (rc == HTTPC_ERROR_CONNECTION_REFUSED || rc == HTTPC_ERROR_SEND_HEADER_FAILED ||
+      rc == HTTPC_ERROR_SEND_PAYLOAD_FAILED || rc == HTTPC_ERROR_CONNECTION_LOST) {
+    tgReset();
+    rc = tgRichiesta("sendMessage", "", &body, risposta);
+  }
+  if (rc != 200) { tgFallito("sendMessage", rc); return false; }
+  tgSuccesso();
+  return true;
+}
+
+void tgAvvisa(const String &testo) { if (tgOwner.length()) tgInvia(tgOwner, testo); }
+
+// Ora (HH:MM) tra 'secondi' secondi
+String oraTra(long secondi) {
+  time_t t = time(nullptr) + secondi;
+  struct tm tt;
+  localtime_r(&t, &tt);
+  return hhmm(tt.tm_hour * 60 + tt.tm_min);
+}
+
+String testoConsumi() {
+  return "Consumo oggi: " + String(whOggi / 1000.0, 2) + " kWh (" + String(whOggi / 1000.0 * prezzo, 2) + " €)" +
+         "\nIeri: " + String(whIeri / 1000.0, 2) + " kWh (" + String(whIeri / 1000.0 * prezzo, 2) + " €)" +
+         "\nPotenza ora: " + String(potenzaUtile, 0) + " W" +
+         "\nPrezzo: " + String(prezzo, 3) + " €/kWh (stima dalla potenza della stufa)";
+}
+
+String testoStato() {
+  char modo = modoAttuale();
+  String s = "Stanza: " + (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) + " °C";
+  if (!isnan(umidita)) s += ", umidità " + String(umidita, 0) + "%";
+  s += "\nTermometro: " + sensorName;
+  s += "\nModalità: " + String(nomeModo(modo)) + " " + String(tempModo(modo), 1) + " °C";
+  if (sostituisci) s += " (sostituita fino al prossimo cambio)";
+  if (inVacanza()) s += "\nVacanza fino al " + dataIt(vacanzaFino) + " compreso: antigelo " + String(antigelo, 1) + " °C";
+  if (anticipoInCorso)
+    s += "\nAvvio anticipato: già a " + String(tempModo(anticipoModo), 1) + " °C per " + nomeModo(anticipoModo) + " delle " + hhmm(anticipoOra);
+  if (finestraAttiva) {
+    long resto = ((long)FINESTRA_MS - (long)(millis() - finestraInizio)) / 1000;
+    s += "\nFinestra aperta: pausa fino alle " + oraTra(resto > 0 ? resto : 0);
+  }
+  String stufa = nomeStato(); stufa.replace("&agrave;", "à");
+  s += "\nStufa: " + stufa;
+  String pc = prossimoCambio();
+  if (pc.length()) s += "\nProssimo cambio: " + pc;
+  s += "\nTemperature: Comfort " + String(tComfort, 1) + ", Sonno " + String(tSonno, 1) + ", Assente " + String(tAssente, 1);
+  s += "\nConsumo oggi: " + String(whOggi / 1000.0, 2) + " kWh (" + String(whOggi / 1000.0 * prezzo, 2) + " €), ieri " +
+       String(whIeri / 1000.0, 2) + " kWh";
+  s += "\nVelocità di riscaldamento: " + String(velocita, 1) + " °C/h";
+  return s;
+}
+
+const char *TG_AIUTO =
+  "Comandi:\n"
+  "Stato - temperatura e modalità\n"
+  "Comfort / Sonno / Assente - sostituisci fino al prossimo cambio di fascia\n"
+  "Programma - torna a seguire il programma\n"
+  "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
+  "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
+  "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
+  "Antigelo 7 - temperatura durante la vacanza\n"
+  "Consumi - energia e costo di oggi e ieri\n"
+  "Anticipo on/off - avvio anticipato prima delle fasce più calde\n"
+  "Finestra on/off - pausa se la stanza si raffredda di colpo\n"
+  "Prezzo 0.33 - prezzo dell'energia in €/kWh\n"
+  "Allarme 15 - avviso se la stanza scende sotto questa temperatura\n"
+  "Resoconto - resoconto della settimana in corso\n"
+  "Diagnostica - stato tecnico dell'ESP32\n"
+  "Riavvia - riavvia l'ESP32\n"
+  "Versione - versione installata e disponibile\n"
+  "Aggiorna - installa la nuova versione del firmware";
+
+// definite piu' avanti
+String testoDiagnostica();
+String testoResoconto();
+String cmdAggiorna();
+String cmdVersione();
+String cmdRiavvia();
+
+// ---- impostazioni (comuni a Telegram, MQTT e pagina web). esitoOk = false se il valore non e' valido.
+String esito(bool ok, const String &testo) { esitoOk = ok; return testo; }
+
+bool leggiNumero(String v, float &x) {
+  v.trim(); v.replace(",", ".");
+  if (v.isEmpty() || !(isDigit(v[0]) || v[0] == '-' || v[0] == '.')) return false;
+  x = v.toFloat();
+  return true;
+}
+
+// v = "off" oppure "AAAA-MM-GG"
+String cmdVacanza(String v) {
+  v.trim(); v.toLowerCase();
+  if (v.isEmpty())
+    return esito(true, vacanzaFino.length() ? "Vacanza fino al " + dataIt(vacanzaFino) + " compreso, antigelo " + String(antigelo, 1) + " °C."
+                                            : String("Vacanza non attiva. Scrivi: vacanza AAAA-MM-GG"));
+  if (v == "off" || v == "no") {
+    vacanzaFino = ""; prefs.remove("vac"); ultimoPoll = 0; aggiornaAnticipo();
+    return esito(true, "Vacanza annullata: la stufa segue il programma.");
+  }
+  bool forma = v.length() == 10 && v[4] == '-' && v[7] == '-';
+  for (int i : {0, 1, 2, 3, 5, 6, 8, 9}) if (forma && !isDigit(v[i])) forma = false;
+  if (!forma) return esito(false, "Data non valida: usa AAAA-MM-GG (es. 2026-12-27) oppure off.");
+  int a = v.substring(0, 4).toInt(), m = v.substring(5, 7).toInt(), g = v.substring(8, 10).toInt();
+  const int giorniMese[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+  int maxG = m >= 1 && m <= 12 ? giorniMese[m - 1] + (m == 2 && a % 4 == 0 && (a % 100 != 0 || a % 400 == 0)) : 0;
+  if (a < 2024 || a > 2099 || g < 1 || g > maxG) return esito(false, "Data non valida: " + v + ".");
+  String oggi = oggiISO();
+  if (oggi.length() && v < oggi) return esito(false, "La data " + dataIt(v) + " è già passata.");
+  vacanzaFino = v; prefs.putString("vac", v); ultimoPoll = 0; aggiornaAnticipo();
+  return esito(true, "Vacanza fino al " + dataIt(v) + " compreso: antigelo " + String(antigelo, 1) +
+                         " °C. Dal giorno dopo alle 00:00 torna il programma.");
+}
+
+String cmdAntigelo(const String &v) {
+  float x;
+  if (!leggiNumero(v, x) || x < 5 || x > 15) return esito(false, "Antigelo non valido: usa un valore tra 5 e 15.");
+  antigelo = x; prefs.putFloat("antig", x); ultimoPoll = 0;
+  return esito(true, "Antigelo impostato a " + String(x, 1) + " °C.");
+}
+
+String cmdPrezzo(const String &v) {
+  float x;
+  if (!leggiNumero(v, x) || x < 0 || x > 2) return esito(false, "Prezzo non valido: usa un valore tra 0 e 2 €/kWh.");
+  prezzo = x; prefs.putFloat("prezzo", x);
+  return esito(true, "Prezzo impostato a " + String(x, 3) + " €/kWh.");
+}
+
+String cmdAllarme(const String &v) {
+  float x;
+  if (!leggiNumero(v, x) || x < 0 || x > 25) return esito(false, "Soglia non valida: usa un valore tra 0 e 25.");
+  allarmeMin = x; prefs.putFloat("allMin", x);
+  return esito(true, "Avviso se la stanza resta sotto " + String(x, 1) + " °C per 10 minuti.");
+}
+
+String cmdAnticipo(String v) {
+  v.trim(); v.toLowerCase();
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  anticipoOn = v == "on"; prefs.putBool("antic", anticipoOn); aggiornaAnticipo(); ultimoPoll = 0;
+  return esito(true, anticipoOn ? "Avvio anticipato attivo." : "Avvio anticipato disattivato.");
+}
+
+String cmdFinestra(String v) {
+  v.trim(); v.toLowerCase();
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  finestraOn = v == "on"; prefs.putBool("finOn", finestraOn);
+  return esito(true, finestraOn ? "Rilevamento finestra aperta attivo." : "Rilevamento finestra aperta disattivato.");
+}
+
+// Porta un comando nella forma "comfort 21": minuscolo, senza "/" iniziale ne' "@nomebot".
+String normalizzaComando(String testo) {
+  testo.trim(); testo.toLowerCase();
+  if (testo.startsWith("/")) testo.remove(0, 1);
+  int at = testo.indexOf('@');                    // "/stato@nomebot"
+  if (at >= 0) { int sp = testo.indexOf(' ', at); testo.remove(at, sp < 0 ? testo.length() - at : sp - at); }
+  return testo;
+}
+
+// Esegue un comando testuale (bot Telegram e MQTT) e ritorna la risposta da mostrare.
+String eseguiComando(String testo) {
+  testo = normalizzaComando(testo);
+  String parola = testo, valore;
+  int sp = testo.indexOf(' ');
+  if (sp >= 0) { parola = testo.substring(0, sp); valore = testo.substring(sp + 1); valore.trim(); valore.replace(",", "."); }
+
+  char lettera = parola == "comfort" ? 'C' : parola == "sonno" ? 'S' : parola == "assente" ? 'A' : 0;
+  if (parola == "start" || parola == "stato") {
+    return testoStato();
+  } else if (lettera && valore.isEmpty()) {
+    impostaSost(lettera); ultimoPoll = 0;
+    String pc = prossimoCambio();
+    return String(nomeModo(lettera)) + " " + String(tempModo(lettera), 1) + " °C fino al prossimo cambio di fascia" +
+           (pc.length() ? " (" + pc + ")." : ".");
+  } else if (lettera) {
+    float v = valore.toFloat();
+    if (v < 5 || v > 28) return "Temperatura non valida: usa un valore tra 5 e 28.";
+    if (lettera == 'C') { tComfort = v; prefs.putFloat("tC", v); }
+    if (lettera == 'S') { tSonno = v; prefs.putFloat("tS", v); }
+    if (lettera == 'A') { tAssente = v; prefs.putFloat("tA", v); }
+    ultimoPoll = 0;
+    return String(nomeModo(lettera)) + " impostato a " + String(v, 1) + " °C.";
+  } else if (parola == "programma") {
+    impostaSost(0); ultimoPoll = 0;
+    char m = modoAttuale();
+    return "Segue il programma: ora " + String(nomeModo(m)) + " " + String(tempModo(m), 1) + " °C.";
+  } else if (parola == "auto" && (valore == "off" || valore == "on")) {
+    impostaAttivo(valore == "on");
+    return attivo ? "Controllo automatico riacceso." : "Controllo automatico spento: la stufa segue il programma dell'app Mill.";
+  } else if (parola == "vacanza") {
+    return cmdVacanza(valore);
+  } else if (parola == "antigelo") {
+    return valore.isEmpty() ? "Antigelo: " + String(antigelo, 1) + " °C." : cmdAntigelo(valore);
+  } else if (parola == "prezzo") {
+    return valore.isEmpty() ? "Prezzo: " + String(prezzo, 3) + " €/kWh." : cmdPrezzo(valore);
+  } else if (parola == "allarme") {
+    return valore.isEmpty() ? "Avviso sotto " + String(allarmeMin, 1) + " °C." : cmdAllarme(valore);
+  } else if (parola == "anticipo" && valore.length()) {
+    return cmdAnticipo(valore);
+  } else if (parola == "finestra" && valore.length()) {
+    return cmdFinestra(valore);
+  } else if (parola == "consumi" || parola == "consumo") {
+    return testoConsumi();
+  } else if (parola == "diagnostica") {
+    return testoDiagnostica();
+  } else if (parola == "resoconto") {
+    return testoResoconto();
+  } else if (parola == "riavvia") {
+    return cmdRiavvia();
+  } else if (parola == "versione") {
+    return cmdVersione();
+  } else if (parola == "aggiorna") {
+    return cmdAggiorna();
+  }
+  return TG_AIUTO;
+}
+
+void tgComando(const String &chat, const String &nome, const String &testo) {
+  if (tgOwner.isEmpty()) {
+    if (normalizzaComando(testo) != "start") { tgInvia(chat, "Scrivi /start per collegarti al bot.", false); return; }
+    tgOwner = chat; prefs.putString("tgOwner", chat);
+    tgInvia(chat, "Ciao " + nome + ", il bot ora risponde solo a te.\n\n" + testoStato() + "\n\n" + TG_AIUTO);
+    return;
+  }
+  if (chat != tgOwner) { tgInvia(chat, "Non autorizzato", false); return; }
+  tgInvia(chat, eseguiComando(testo));
+}
+
+void tgPoll() {
+  String risposta;
+  bool giaAperta = tgClient.connected();
+  unsigned long t0 = millis();
+  int rc = tgRichiesta("getUpdates", "?timeout=0&limit=5&offset=" + String(tgOffset), nullptr, risposta);
+  // riepilogo sulla seriale una volta al minuto
+  static unsigned long statInizio = 0, statMs = 0, statMsMax = 0; static int statOk = 0, statKo = 0, statRiuso = 0;
+  unsigned long durata = millis() - t0;
+  if (rc == 200) { statOk++; statMs += durata; if (durata > statMsMax) statMsMax = durata; } else statKo++;
+  if (giaAperta) statRiuso++;
+  if (millis() - statInizio > 60000UL) {
+    Serial.printf("[TG] ultimo minuto: %d ok (media %lu ms, max %lu ms), %d falliti, %d su connessione gia' aperta, heap %u, blocco max %u\n",
+                  statOk, statOk ? statMs / statOk : 0, statMsMax, statKo, statRiuso, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+    statInizio = millis(); statMs = statMsMax = 0; statOk = statKo = statRiuso = 0;
+  }
+  if (rc != 200) { tgFallito("getUpdates", rc); return; }
+  tgSuccesso();
+  JsonDocument filtro;
+  filtro["result"][0]["update_id"] = true;
+  filtro["result"][0]["message"]["chat"]["id"] = true;
+  filtro["result"][0]["message"]["from"]["first_name"] = true;
+  filtro["result"][0]["message"]["text"] = true;
+  JsonDocument doc;
+  DeserializationError e = deserializeJson(doc, risposta, DeserializationOption::Filter(filtro));
+  risposta = String();
+  if (e) { segnalaErrore("Telegram", String("JSON Telegram: ") + e.c_str()); return; }
+  for (JsonObject u : doc["result"].as<JsonArray>()) {
+    tgOffset = u["update_id"].as<long>() + 1;
+    if (!tgPronto) continue;                       // all'avvio scarta i messaggi vecchi
+    if (u["message"]["text"].isNull()) continue;
+    char chat[24];
+    snprintf(chat, sizeof(chat), "%lld", u["message"]["chat"]["id"].as<long long>());
+    tgComando(chat, u["message"]["from"]["first_name"] | "", u["message"]["text"].as<String>());
+  }
+  if (doc["result"].size() < 5) tgPronto = true;
+}
+
+// ---------------------------------------------------------------- STORICO 24 ORE (in RAM)
+// Un campione ogni 10 minuti: temperatura media, obiettivo medio, frazione del tempo in RISCALDA.
+const int ST_N = 144;
+const long ST_PASSO = 600;
+const int16_t ST_NULLO = INT16_MIN;
+int16_t stTemp[ST_N], stObj[ST_N];   // decimi di grado
+uint8_t stSc[ST_N];                  // percento, 255 = mancante
+int stInizio = 0, stConta = 0;
+time_t stUltimo = 0;                 // epoch del campione piu' recente
+// periodo in corso
+time_t accSlot = 0;
+float accT = 0, accO = 0;
+int accNT = 0, accNO = 0, accMin = 0, accRisc = 0;
+bool mqStoriaDaPubblicare = false;
+
+int stIdx(int k) { return (stInizio + k) % ST_N; }   // k = 0 il piu' vecchio
+
+void stAggiungi(int16_t t, int16_t o, uint8_t sc) {
+  int i = (stInizio + stConta) % ST_N;
+  if (stConta < ST_N) stConta++; else stInizio = (stInizio + 1) % ST_N;
+  stTemp[i] = t; stObj[i] = o; stSc[i] = sc;
+}
+
+// Chiude il periodo accumulato e lo aggiunge allo storico (riempie di null eventuali buchi).
+void stChiudi() {
+  if (!accSlot || !accMin) return;
+  if (stConta && accSlot <= stUltimo) return;
+  if (stConta) {
+    long vuoti = (accSlot - stUltimo) / ST_PASSO - 1;
+    if (vuoti >= ST_N) stConta = 0;
+    else for (long i = 0; i < vuoti; i++) stAggiungi(ST_NULLO, ST_NULLO, 255);
+  }
+  stAggiungi(accNT ? (int16_t)lroundf(accT / accNT * 10) : ST_NULLO, accNO ? (int16_t)lroundf(accO / accNO * 10) : ST_NULLO,
+             (uint8_t)lroundf(accRisc * 100.0f / accMin));
+  stUltimo = accSlot;
+  mqStoriaDaPubblicare = true;
+}
+
+// {"t0":...,"passo":600,"temp":[...],"obj":[...],"sc":[...]} scritto a pezzi, senza String grandi
+void storiaScrivi(Print &o) {
+  o.print("{\"t0\":");
+  if (stConta) o.print((long)(stUltimo - (time_t)(stConta - 1) * ST_PASSO)); else o.print("null");
+  o.print(",\"passo\":600,\"temp\":[");
+  for (int k = 0; k < stConta; k++) {
+    if (k) o.print(',');
+    int16_t v = stTemp[stIdx(k)];
+    if (v == ST_NULLO) o.print("null"); else o.print(v / 10.0, 1);
+  }
+  o.print("],\"obj\":[");
+  for (int k = 0; k < stConta; k++) {
+    if (k) o.print(',');
+    int16_t v = stObj[stIdx(k)];
+    if (v == ST_NULLO) o.print("null"); else o.print(v / 10.0, 1);
+  }
+  o.print("],\"sc\":[");
+  for (int k = 0; k < stConta; k++) {
+    if (k) o.print(',');
+    uint8_t v = stSc[stIdx(k)];
+    if (v == 255) o.print("null"); else o.print(v / 100.0, 2);
+  }
+  o.print("]}");
+}
+
+class ContaPrint : public Print {
+ public:
+  size_t n = 0;
+  size_t write(uint8_t) override { n++; return 1; }
+  size_t write(const uint8_t *, size_t l) override { n += l; return l; }
+};
+
+// Raccoglie i byte in blocchi da 256 e li passa a 'invia'
+class BloccoPrint : public Print {
+ public:
+  explicit BloccoPrint(std::function<void(const uint8_t *, size_t)> f) : invia(f) {}
+  size_t write(uint8_t c) override { b[n++] = c; if (n == sizeof(b)) svuota(); return 1; }
+  size_t write(const uint8_t *p, size_t l) override { for (size_t i = 0; i < l; i++) write(p[i]); return l; }
+  void svuota() { if (n) { invia(b, n); n = 0; } }
+ private:
+  std::function<void(const uint8_t *, size_t)> invia;
+  uint8_t b[256];
+  size_t n = 0;
+};
+
+// ---------------------------------------------------------------- MQTT (broker cloud con TLS)
+// Certificati radice per il broker MQTT (si sceglie in config.h con MQTT_CA).
+// ISRG Root X1 (Let's Encrypt, es. HiveMQ Cloud), scade il 04/06/2035.
+#define PEM_ISRG_X1 \
+"-----BEGIN CERTIFICATE-----\n" \
+"MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\n" \
+"TzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\n" \
+"cmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\n" \
+"WhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\n" \
+"ZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\n" \
+"MTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\n" \
+"h77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n" \
+"0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\n" \
+"A5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\n" \
+"T8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\n" \
+"B5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\n" \
+"B5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\n" \
+"KBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\n" \
+"OlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\n" \
+"jh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\n" \
+"qHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\n" \
+"rU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\n" \
+"HRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\n" \
+"hkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\n" \
+"ubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n" \
+"3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\n" \
+"NFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\n" \
+"ORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\n" \
+"TkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\n" \
+"jNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\n" \
+"oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n" \
+"4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\n" \
+"mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\n" \
+"emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n" \
+"-----END CERTIFICATE-----\n"
+
+// DigiCert Global Root G2 (es. EMQX Cloud Serverless, *.emqxsl.com), scade il 15/01/2038.
+#define PEM_DIGICERT_G2 \
+"-----BEGIN CERTIFICATE-----\n" \
+"MIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\n" \
+"MQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\n" \
+"d3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\n" \
+"MjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\n" \
+"MRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\n" \
+"b20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n" \
+"9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n" \
+"2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n" \
+"1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\n" \
+"q2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\n" \
+"tCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\n" \
+"vIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\n" \
+"BgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n" \
+"5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n" \
+"1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\n" \
+"NeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\n" \
+"Fdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n" \
+"8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\n" \
+"pLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\n" \
+"MrY=\n" \
+"-----END CERTIFICATE-----\n"
+
+const char *MQTT_CA_ISRG_X1 = PEM_ISRG_X1;
+const char *MQTT_CA_DIGICERT_G2 = PEM_DIGICERT_G2;
+const char *MQTT_CA_TUTTI = PEM_ISRG_X1 PEM_DIGICERT_G2;   // accetta entrambi
+#ifndef MQTT_CA
+#define MQTT_CA MQTT_CA_TUTTI
+#endif
+
+WiFiClientSecure mqClient;          // client TLS dedicato all'MQTT
+PubSubClient mqtt(mqClient);
+bool mqAbilitato() { return strlen(MQTT_HOST) > 0; }
+String mqClientId;
+unsigned long mqUltimoTentativo = 0;
+unsigned long mqUltimaPubblicazione = 0, mqUltimoControllo = 0;
+bool mqForzaPubblica = true;
+String mqFirma;                     // contenuto dell'ultima pubblicazione, per pubblicare subito ai cambi
+int mqFallimenti = 0;
+unsigned long mqPrimoFallimento = 0;
+String mqMotivo = "in attesa del primo collegamento";
+const int MQ_SOGLIA_ERRORE = 5;     // errore in pagina solo dopo 5 fallimenti di fila
+bool mqPrimaConnessione = true;
+unsigned long mqRiconnessioni = 0;  // collegamenti riusciti dopo il primo
+unsigned long mqDiagUltima = 0;     // ultima pubblicazione di diag e settimana
+bool mqAggPubblica = true;          // ripubblicare "aggiornamento"
+unsigned long mqDisconnessoDa = 0;  // millis() da quando l'MQTT e' scollegato con il Wi-Fi presente
+bool mqAvvisato = false;
+
+String mqTopic(const char *nome) { return String(MQTT_BASE) + "/" + nome; }
+
+// Attesa tra un tentativo e l'altro: 15 s, poi 30 s, 60 s, al massimo 2 minuti.
+unsigned long mqAttesa() {
+  if (mqFallimenti >= 6) return 120000UL;
+  if (mqFallimenti >= 4) return 60000UL;
+  if (mqFallimenti >= 2) return 30000UL;
+  return 15000UL;
+}
+
+const char *mqStatoTesto(int s) {
+  switch (s) {
+    case MQTT_CONNECTION_TIMEOUT:      return "timeout della connessione";
+    case MQTT_CONNECTION_LOST:         return "connessione persa";
+    case MQTT_CONNECT_FAILED:          return "collegamento al server non riuscito";
+    case MQTT_DISCONNECTED:            return "scollegato";
+    case MQTT_CONNECT_BAD_PROTOCOL:    return "protocollo non supportato";
+    case MQTT_CONNECT_BAD_CLIENT_ID:   return "client id rifiutato";
+    case MQTT_CONNECT_UNAVAILABLE:     return "server non disponibile";
+    case MQTT_CONNECT_BAD_CREDENTIALS: return "utente o password errati";
+    case MQTT_CONNECT_UNAUTHORIZED:    return "non autorizzato";
+    default:                           return "errore sconosciuto";
+  }
+}
+
+const char *stufaBreve() {
+  switch (stato) {
+    case RISCALDA: return "scalda";
+    case RIPOSO:   return "pausa";
+    case SICURA:   return "sicura";
+    case MANUALE:  return "manuale";
+    case FINESTRA: return "finestra";
+    default:       return "avvio";
+  }
+}
+
+String programmaJson() {
+  JsonDocument d;
+  JsonArray a = d.to<JsonArray>();
+  for (int g = 0; g < 7; g++) a.add(prog[g]);
+  String s; serializeJson(d, s);
+  return s;
+}
+
+// Pubblica "storia" (retained, ~3 KB) a flusso: prima conta i byte, poi li scrive a blocchi di 256.
+void mqPubblicaStoria() {
+  mqStoriaDaPubblicare = false;
+  ContaPrint c;
+  storiaScrivi(c);
+  String t = mqTopic("storia");
+  if (!mqtt.beginPublish(t.c_str(), c.n, true)) { Serial.println("[MQTT] storia: beginPublish fallito"); return; }
+  size_t scritti = 0;
+  BloccoPrint b([&scritti](const uint8_t *p, size_t l) { scritti += mqtt.write(p, l); });
+  storiaScrivi(b);
+  b.svuota();
+  mqtt.endPublish();
+  if (scritti != c.n) Serial.printf("[MQTT] storia: scritti %u di %u byte\n", (unsigned)scritti, (unsigned)c.n);
+}
+
+// Pubblica tutti i topic (retained). Lo fa ogni 60 s, oppure subito se qualcosa e' cambiato.
+void mqPubblicaSeServe() {
+  if (!mqtt.connected()) return;
+  if (!mqForzaPubblica && millis() - mqUltimoControllo < 2000UL) return;
+  mqUltimoControllo = millis();
+
+  if (mqStoriaDaPubblicare) mqPubblicaStoria();
+
+  char modo = modoAttuale();
+  String sTemp = isnan(tempStanza) ? String() : String(tempStanza, 1);
+  String sUmid = isnan(umidita) ? String() : String(umidita, 1);
+  String sObiettivo = String(obiettivo(), 1);
+  String sComfort = String(tComfort, 1), sSonno = String(tSonno, 1), sAssente = String(tAssente, 1);
+  String sProssimo = prossimoCambio();
+  String sProg = programmaJson();
+  String sVacanza = vacanzaFino.length() ? vacanzaFino : String("off");
+  String sAntigelo = String(antigelo, 1), sVelocita = String(velocita, 2), sAllarme = String(allarmeMin, 1);
+  char sCons[200];
+  snprintf(sCons, sizeof(sCons), "{\"oggi_kwh\":%.3f,\"ieri_kwh\":%.3f,\"oggi_eur\":%.2f,\"ieri_eur\":%.2f,\"potenza_w\":%ld,\"prezzo\":%.3f}",
+           whOggi / 1000.0, whIeri / 1000.0, whOggi / 1000.0 * prezzo, whIeri / 1000.0 * prezzo, lroundf(potenzaUtile), prezzo);
+
+  JsonDocument d;
+  if (sTemp.length()) d["temperatura"] = serialized(sTemp);
+  if (sUmid.length()) d["umidita"] = serialized(sUmid);
+  d["modo"] = nomeModo(modo);
+  d["obiettivo"] = serialized(sObiettivo);
+  d["stufa"] = stufaBreve();
+  d["sostituita"] = sostituisci ? 1 : 0;
+  d["comfort"] = serialized(sComfort);
+  d["sonno"] = serialized(sSonno);
+  d["assente"] = serialized(sAssente);
+  d["auto"] = attivo ? "on" : "off";
+  d["prossimo"] = sProssimo;
+  d["termometro"] = sensorName;
+  d["vacanza"] = sVacanza;
+  d["antigelo"] = serialized(sAntigelo);
+  d["anticipo"] = anticipoOn ? "on" : "off";
+  d["anticipo_in_corso"] = anticipoInCorso ? 1 : 0;
+  d["velocita"] = serialized(sVelocita);
+  d["finestra_on"] = finestraOn ? "on" : "off";
+  d["finestra"] = finestraAttiva ? 1 : 0;
+  d["allarme_min"] = serialized(sAllarme);
+  String firma; serializeJson(d, firma);
+  firma += sProg;
+  firma += sCons;
+
+  if (!mqForzaPubblica && firma == mqFirma && millis() - mqUltimaPubblicazione < 60000UL) return;
+  mqForzaPubblica = false;
+  mqFirma = firma;
+  mqUltimaPubblicazione = millis();
+
+  d["ora"] = oraAdesso();
+  String sJson; serializeJson(d, sJson);
+  auto pub = [](const char *nome, const String &v) { mqtt.publish(mqTopic(nome).c_str(), v.c_str(), true); };
+  if (sTemp.length()) pub("temperatura", sTemp);
+  if (sUmid.length()) pub("umidita", sUmid);
+  pub("modo", nomeModo(modo));
+  pub("obiettivo", sObiettivo);
+  pub("stufa", stufaBreve());
+  pub("sostituita", sostituisci ? "1" : "0");
+  pub("comfort", sComfort);
+  pub("sonno", sSonno);
+  pub("assente", sAssente);
+  pub("auto", attivo ? "on" : "off");
+  pub("prossimo", sProssimo);
+  pub("programma", sProg);
+  pub("vacanza", sVacanza);
+  pub("antigelo", sAntigelo);
+  pub("anticipo", anticipoOn ? "on" : "off");
+  pub("velocita", sVelocita);
+  pub("finestra_on", finestraOn ? "on" : "off");
+  pub("finestra", finestraAttiva ? "1" : "0");
+  pub("allarme_min", sAllarme);
+  pub("consumo", sCons);
+  pub("stato", sJson);
+}
+
+void mqRispondi(const String &testo) { mqtt.publish(mqTopic("risposta").c_str(), testo.c_str(), false); }
+
+// Programma settimanale da JSON: ["00:00S 06:30C ...", ... 7 giorni Lun..Dom]
+String mqImpostaProgramma(const String &json) {
+  JsonDocument d;
+  if (deserializeJson(d, json) || !d.is<JsonArray>() || d.size() != 7) return "Programma non valido: serve un array JSON di 7 giorni.";
+  String giorni[7];
+  for (int g = 0; g < 7; g++) {
+    giorni[g] = d[g] | "";
+    giorni[g].trim(); giorni[g].toUpperCase();
+    if (!progValido(giorni[g])) return String("Programma di ") + GIORNI[g] + " non valido, non salvato.";
+  }
+  for (int g = 0; g < 7; g++) { prog[g] = giorni[g]; prefs.putString(("p" + String(g)).c_str(), giorni[g]); }
+  erroreRisolto("Programma");
+  ultimoPoll = 0;
+  return "Programma salvato.";
+}
+
+void mqRicevuto(char *topic, byte *payload, unsigned int len) {
+  String t(topic), v;
+  v.reserve(len);
+  for (unsigned int i = 0; i < len; i++) v += (char)payload[i];
+  v.trim();
+  String base = String(MQTT_BASE) + "/";
+  if (!t.startsWith(base)) return;
+  t.remove(0, base.length());
+  Serial.printf("[MQTT] ricevuto %s\n", t.c_str());
+
+  String risposta;
+  if (t == "cmd") risposta = eseguiComando(v);
+  else if (t == "set/modo") {
+    String m = normalizzaComando(v);
+    if (m == "comfort" || m == "sonno" || m == "assente" || m == "programma") risposta = eseguiComando(m);
+    else risposta = "Modo non valido: usa comfort, sonno, assente o programma.";
+  }
+  else if (t == "set/comfort" || t == "set/sonno" || t == "set/assente") risposta = eseguiComando(t.substring(4) + " " + v);
+  else if (t == "set/auto") {
+    String a = normalizzaComando(v);
+    risposta = (a == "on" || a == "off") ? eseguiComando("auto " + a) : "Valore non valido: usa on o off.";
+  }
+  else if (t == "set/programma") risposta = mqImpostaProgramma(v);
+  else if (t == "set/vacanza") risposta = cmdVacanza(v);
+  else if (t == "set/antigelo") risposta = cmdAntigelo(v);
+  else if (t == "set/anticipo") risposta = cmdAnticipo(v);
+  else if (t == "set/finestra_on") risposta = cmdFinestra(v);
+  else if (t == "set/prezzo") risposta = cmdPrezzo(v);
+  else if (t == "set/allarme_min") risposta = cmdAllarme(v);
+  else return;
+  mqRispondi(risposta);
+  mqForzaPubblica = true;
+}
+
+void mqFallito() {
+  if (mqFallimenti == 0) mqPrimoFallimento = millis();
+  mqFallimenti++;
+  char tls[100] = "";
+  mqClient.lastError(tls, sizeof(tls));
+  mqMotivo = String(mqStatoTesto(mqtt.state())) + (tls[0] ? String(", TLS: ") + tls : String());
+  Serial.printf("[MQTT] collegamento fallito: %s (di fila: %d, heap %u)\n", mqMotivo.c_str(), mqFallimenti, ESP.getFreeHeap());
+  if (mqFallimenti >= MQ_SOGLIA_ERRORE) {
+    unsigned long minuti = (millis() - mqPrimoFallimento) / 60000UL;
+    segnalaErrore("MQTT", "MQTT non collegato da " +
+                              (minuti < 1 ? String("meno di un minuto") : String(minuti) + (minuti == 1 ? " minuto" : " minuti")) +
+                              " (" + mqMotivo + ")", true);
+  }
+}
+
+void mqSetup() {
+  if (!mqAbilitato()) return;
+  mqClient.setCACert(MQTT_CA);
+  mqClient.setHandshakeTimeout(8);
+  mqtt.setServer(MQTT_HOST, MQTT_PORT);
+  mqtt.setBufferSize(6144);
+  mqtt.setKeepAlive(60);
+  mqtt.setSocketTimeout(5);
+  mqtt.setCallback(mqRicevuto);
+  String mac = WiFi.macAddress(); mac.replace(":", "");
+  mqClientId = "stufa-camera-" + mac;
+}
+
+void mqDiagSeServe();   // piu' avanti
+
+void mqLoop() {
+  if (!mqAbilitato()) return;
+  if (mqtt.connected()) { mqtt.loop(); mqPubblicaSeServe(); if (mqtt.connected()) mqDiagSeServe(); return; }
+  if (mqUltimoTentativo && millis() - mqUltimoTentativo < mqAttesa()) return;
+  struct tm t;
+  if (!oraLocale(t)) { mqMotivo = "in attesa dell'ora esatta"; return; }   // serve per verificare il certificato
+  mqUltimoTentativo = millis();
+  mqClient.stop();
+  String lwt = mqTopic("online");
+  if (mqtt.connect(mqClientId.c_str(), mqUser.c_str(), mqPass.c_str(),
+                   lwt.c_str(), 1, true, "0")) {
+    if (mqFallimenti) Serial.printf("[MQTT] di nuovo collegato dopo %d tentativi falliti\n", mqFallimenti);
+    else Serial.println("[MQTT] collegato");
+    if (mqPrimaConnessione) mqPrimaConnessione = false; else mqRiconnessioni++;
+    mqDiagUltima = 0; mqAggPubblica = true;
+    mqFallimenti = 0; mqMotivo = "";
+    erroreRisolto("MQTT");
+    mqtt.publish(lwt.c_str(), "1", true);
+    mqtt.subscribe(mqTopic("cmd").c_str(), 1);
+    mqtt.subscribe(mqTopic("set/#").c_str(), 1);
+    mqForzaPubblica = true;
+    mqStoriaDaPubblicare = true;
+    mqPubblicaSeServe();
+    if (mqtt.connected()) mqDiagSeServe();
+  } else {
+    mqFallito();
+  }
+}
+
+// ---------------------------------------------------------------- OGNI MINUTO: storico, finestra, consumi, vacanza, avvisi
+unsigned long ultimoMinuto = 0, ultimoSalvataggio = 0;
+unsigned long freddoDa = 0;
+bool freddoAvvisato = false, millAvvisato = false, dgAvvisato = false;
+
+// Numero del giorno locale (cambia a mezzanotte), 0 se l'ora non e' sincronizzata
+long giornoLocale() {
+  struct tm t;
+  if (!oraLocale(t)) return 0;
+  t.tm_hour = 12; t.tm_min = 0; t.tm_sec = 0; t.tm_isdst = -1;
+  return (long)(mktime(&t) / 86400);
+}
+
+void consumiGiorno() {
+  long g = giornoLocale();
+  if (!g) return;
+  if (eGiorno == 0) { eGiorno = g; consumiSalva(); return; }
+  if (g != eGiorno) {   // mezzanotte (o riavvio in un altro giorno)
+    whIeri = g == eGiorno + 1 ? whOggi : 0;
+    whOggi = 0;
+    eGiorno = g;
+    consumiSalva();
+    ultimoSalvataggio = millis();
+  }
+}
+
+// ---------------------------------------------------------------- SETTIMANA (Lun-Dom, ora locale)
+struct Settimana {
+  uint16_t ver;
+  bool precValida;
+  int32_t lunedi;        // giornoLocale() del lunedi' della settimana in corso, 0 = non ancora noto
+  double wh;             // energia della settimana
+  uint32_t minScalda;    // minuti in cui la stufa scaldava
+  double sommaT;         // somma delle temperature stanza (una al minuto)
+  uint32_t nT;
+  float tMin, tMax;
+  double precWh;         // settimana precedente
+  float precEur;
+};
+const uint16_t SETT_VER = 1;
+Settimana sett = {SETT_VER, false, 0, 0, 0, 0, 0, NAN, NAN, 0, 0};
+long ultimoResoconto = 0;   // giornoLocale() della domenica dell'ultimo resoconto inviato
+
+void settSalva() { prefs.putBytes("sett", &sett, sizeof(sett)); }
+
+void settCarica() {
+  Settimana s;
+  if (prefs.isKey("sett") && prefs.getBytes("sett", &s, sizeof(s)) == sizeof(s) && s.ver == SETT_VER) sett = s;
+  ultimoResoconto = prefs.getLong("resDay", 0);
+}
+
+void settAzzera() { sett.wh = 0; sett.minScalda = 0; sett.sommaT = 0; sett.nT = 0; sett.tMin = sett.tMax = NAN; }
+
+// Alla mezzanotte tra domenica e lunedi' (o dopo un riavvio in un'altra settimana) sposta la settimana in "precedente"
+void settGiorno() {
+  struct tm t;
+  long g = giornoLocale();
+  if (!g || !oraLocale(t)) return;
+  long lun = g - (t.tm_wday + 6) % 7;
+  if (sett.lunedi == 0) { sett.lunedi = lun; settSalva(); return; }
+  if (lun == sett.lunedi) return;
+  if (lun == sett.lunedi + 7) { sett.precWh = sett.wh; sett.precEur = sett.wh / 1000.0 * prezzo; sett.precValida = true; }
+  else { sett.precWh = 0; sett.precEur = 0; sett.precValida = false; }
+  settAzzera();
+  sett.lunedi = lun;
+  settSalva();
+}
+
+// ---------------------------------------------------------------- STORICO IN FLASH
+struct StoriaSalvata {
+  uint16_t ver, conta;
+  int64_t ultimo;          // epoch del campione piu' recente
+  int16_t temp[ST_N], obj[ST_N];
+  uint8_t sc[ST_N];
+};
+const uint16_t STORIA_VER = 1;
+bool stCaricato = false;     // lo storico salvato e' stato ricaricato (serve l'ora esatta)
+StoriaSalvata stBuf;         // statico: niente 700 byte sullo stack
+
+void storiaSalva() {
+  if (!stCaricato) return;   // non sovrascrivere lo storico salvato prima di averlo ricaricato
+  stBuf.ver = STORIA_VER; stBuf.conta = stConta; stBuf.ultimo = stUltimo;
+  for (int k = 0; k < stConta; k++) { int i = stIdx(k); stBuf.temp[k] = stTemp[i]; stBuf.obj[k] = stObj[i]; stBuf.sc[k] = stSc[i]; }
+  prefs.putBytes("storia", &stBuf, sizeof(stBuf));
+}
+
+// Tiene solo i campioni delle ultime 24 ore; i buchi fino ad adesso li riempie stChiudi() con null.
+void storiaCarica(time_t adesso) {
+  stCaricato = true;
+  if (!prefs.isKey("storia") || prefs.getBytes("storia", &stBuf, sizeof(stBuf)) != sizeof(stBuf) || stBuf.ver != STORIA_VER ||
+      stBuf.conta > ST_N || stBuf.conta == 0)
+    return;
+  int tenuti = 0;
+  for (int k = 0; k < stBuf.conta; k++) {
+    time_t tk = (time_t)(stBuf.ultimo - (int64_t)(stBuf.conta - 1 - k) * ST_PASSO);
+    if (tk <= adesso - 86400 || tk > adesso) continue;
+    stAggiungi(stBuf.temp[k], stBuf.obj[k], stBuf.sc[k]);
+    tenuti++;
+  }
+  if (tenuti) { stUltimo = (time_t)stBuf.ultimo; mqStoriaDaPubblicare = true; }
+  Serial.printf("[STORICO] ricaricati %d campioni su %d\n", tenuti, stBuf.conta);
+}
+
+// Salva storico, consumi e settimana (ogni 30 minuti e prima di un riavvio comandato o OTA)
+void salvaTutto() {
+  consumiSalva();
+  storiaSalva();
+  settSalva();
+  ultimoSalvataggio = millis();
+  Serial.println("[FLASH] dati salvati");
+}
+
+void finestraFine(const char *motivo) {
+  finestraAttiva = false;
+  for (float &x : letture) x = NAN;
+  Serial.printf("[FINESTRA] fine (%s)\n", motivo);
+  tgAvvisa("Finestra: fine della pausa (" + (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) +
+           " °C), la stufa riprende il controllo normale.");
+  ultimoPoll = 0;
+}
+
+void campiona() {
+  bool fresca = ultimaLettura && millis() - ultimaLettura < 180000UL && !isnan(tempStanza);
+
+  // --- finestra aperta (letture al minuto)
+  lettureIdx = (lettureIdx + 1) % 11;
+  letture[lettureIdx] = fresca ? tempStanza : NAN;
+  if (finestraAttiva && (millis() - finestraInizio >= FINESTRA_MS || !finestraOn || !attivo || inSicura))
+    finestraFine(millis() - finestraInizio >= FINESTRA_MS ? "20 minuti passati" : "disattivata");
+  if (!finestraAttiva && finestraOn && attivo && !inSicura && fresca) {
+    float massimo = NAN;
+    for (int i = 0; i < 11; i++)
+      if (i != lettureIdx && !isnan(letture[i]) && (isnan(massimo) || letture[i] > massimo)) massimo = letture[i];
+    if (!isnan(massimo) && massimo - tempStanza >= 1.0f) {
+      finestraAttiva = true;
+      finestraInizio = millis();
+      Serial.printf("[FINESTRA] calo di %.1f °C in 10 minuti\n", massimo - tempStanza);
+      tgAvvisa("Finestra aperta? La stanza è scesa da " + String(massimo, 1) + " a " + String(tempStanza, 1) +
+               " °C in 10 minuti: stufa in pausa per 20 minuti.");
+      ultimoPoll = 0;
+    }
+  }
+
+  // --- consumi: potenza della Mill integrata nel tempo, solo quando la stufa non e' in pausa
+  consumiGiorno();
+  settGiorno();
+  bool ok = millLeggiStato();
+  bool inPausa = stato == RIPOSO || stato == FINESTRA;
+  float w = 0;
+  if (ok && !inPausa)
+    w = segnaleMill >= 0 ? potenzaMill * segnaleMill / 100.0f : (millAccesa || stato == RISCALDA) ? potenzaMill : 0;
+  potenzaUtile = w;
+  if (ok) {
+    if (millUltimaMisura) {
+      double inc = w * (min(millis() - millUltimaMisura, 180000UL) / 3600000.0);
+      whOggi += inc;
+      sett.wh += inc;
+    }
+    millUltimaMisura = millis();
+  }
+  // --- settimana: minuti di riscaldamento e temperatura stanza
+  if (stato == RISCALDA) sett.minScalda++;
+  if (fresca) {
+    sett.sommaT += tempStanza; sett.nT++;
+    if (isnan(sett.tMin) || tempStanza < sett.tMin) sett.tMin = tempStanza;
+    if (isnan(sett.tMax) || tempStanza > sett.tMax) sett.tMax = tempStanza;
+  }
+  // scrittura in flash al massimo ogni 30 minuti (usura)
+  if (millis() - ultimoSalvataggio >= 30 * 60000UL) salvaTutto();
+
+  // --- vacanza finita: dal giorno dopo l'ultimo torna al programma
+  if (vacanzaFino.length()) {
+    String oggi = oggiISO();
+    if (oggi.length() && oggi > vacanzaFino) {
+      vacanzaFino = ""; prefs.remove("vac"); ultimoPoll = 0;
+      tgAvvisa("Vacanza finita: la stufa torna a seguire il programma.");
+    }
+  }
+
+  // --- storico ogni 10 minuti
+  time_t adesso = time(nullptr);
+  if (adesso > 1700000000) {
+    if (!stCaricato) storiaCarica(adesso);   // prima volta con l'ora esatta: ricarica lo storico salvato
+    time_t slot = adesso - adesso % ST_PASSO;
+    if (slot != accSlot) {
+      stChiudi();
+      accSlot = slot; accT = accO = 0; accNT = accNO = accMin = accRisc = 0;
+    }
+    accMin++;
+    if (stato == RISCALDA) accRisc++;
+    if (fresca) { accT += tempStanza; accNT++; }
+    if (attivo) { accO += obiettivo(); accNO++; }
+  }
+
+  // --- avvisi
+  if (fresca && tempStanza < allarmeMin) {
+    if (!freddoDa) freddoDa = millis();
+    if (!freddoAvvisato && millis() - freddoDa >= 10 * 60000UL) {
+      freddoAvvisato = true;
+      tgAvvisa("Attenzione: la stanza è a " + String(tempStanza, 1) + " °C, sotto " + String(allarmeMin, 1) + " °C da più di 10 minuti.");
+    }
+  } else if (fresca) {
+    freddoDa = 0;
+    if (freddoAvvisato && tempStanza >= allarmeMin + 1.0f) freddoAvvisato = false;
+  }
+  if (!millAvvisato && millis() - millUltimoOk > 10 * 60000UL) {
+    millAvvisato = true;
+    tgAvvisa("Attenzione: la stufa Mill non risponde da più di 10 minuti" +
+             (erroreParte == "Mill" && ultimoErrore.length() ? " (" + ultimoErrore + ")." : String(".")));
+  } else if (millAvvisato && millis() - millUltimoOk < 120000UL) {
+    millAvvisato = false;
+    tgAvvisa("Stufa di nuovo raggiungibile.");
+  }
+  // se il controllo automatico e' acceso ed e' gia' partito l'avviso della modalita' sicura, non lo ripete
+  if (!token.isEmpty()) {
+    if (!dgAvvisato && !(attivo && inSicura) && millis() - dgUltimoOk > 10 * 60000UL) {
+      dgAvvisato = true;
+      tgAvvisa("Attenzione: l'hub DIRIGERA (termometro) non risponde da più di 10 minuti.");
+    } else if (dgAvvisato && millis() - dgUltimoOk < 120000UL) {
+      dgAvvisato = false;
+      tgAvvisa("Hub DIRIGERA di nuovo raggiungibile.");
+    }
+  }
+  // MQTT scollegato a lungo mentre il Wi-Fi c'e' (campiona() gira solo con il Wi-Fi collegato)
+  if (mqAbilitato()) {
+    if (mqtt.connected()) {
+      mqDisconnessoDa = 0;
+      if (mqAvvisato) { mqAvvisato = false; tgAvvisa("MQTT di nuovo collegato: l'app da remoto funziona."); }
+    } else {
+      if (!mqDisconnessoDa) mqDisconnessoDa = millis();
+      if (!mqAvvisato && millis() - mqDisconnessoDa > 30 * 60000UL) {
+        mqAvvisato = true;
+        tgAvvisa("Attenzione: MQTT non collegato da più di 30 minuti (" + mqMotivo + "): l'app da remoto non riceve dati.");
+      }
+    }
+  }
+  // resoconto settimanale: domenica dalle 20:00, una sola volta (anche con riavvii)
+  struct tm t;
+  if (tgOwner.length() && oraLocale(t) && t.tm_wday == 0 && t.tm_hour >= 20) {
+    long g = giornoLocale();
+    if (g && ultimoResoconto != g && tgInvia(tgOwner, testoResoconto())) {
+      ultimoResoconto = g;
+      prefs.putLong("resDay", g);
+    }
+  }
+}
+
+const char *motivoReset() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_POWERON:   return "accensione o mancanza di corrente";
+    case ESP_RST_EXT:       return "reset esterno";
+    case ESP_RST_SW:        return "riavvio software (es. aggiornamento OTA)";
+    case ESP_RST_PANIC:     return "errore del programma (panic)";
+    case ESP_RST_INT_WDT:   return "watchdog (interrupt)";
+    case ESP_RST_TASK_WDT:  return "watchdog (task bloccato)";
+    case ESP_RST_WDT:       return "watchdog";
+    case ESP_RST_DEEPSLEEP: return "risveglio da deep sleep";
+    case ESP_RST_BROWNOUT:  return "calo di tensione (brownout)";
+    case ESP_RST_SDIO:      return "SDIO";
+    default:                return "altro";
+  }
+}
+
+// ---------------------------------------------------------------- DIAGNOSTICA
+bool millOk() { return millUltimoOk && millis() - millUltimoOk < 180000UL; }
+bool dirigeraOk() { return dgUltimoOk && millis() - dgUltimoOk < max(180000UL, POLL_SECONDI * 3000UL); }
+String ultimoErroreTesto() { return ultimoErrore.length() ? erroreParte + ": " + ultimoErrore : String(); }
+unsigned long ultimoErroreEta() { return ultimoErrore.length() ? (millis() - erroreMs) / 1000UL : 0; }
+
+void diagJson(JsonDocument &d) {
+  d["ver"] = FW_VERSION;
+  d["ip"] = WiFi.localIP().toString();
+  d["rssi"] = WiFi.RSSI();
+  d["uptime_s"] = millis() / 1000UL;
+  d["heap_free"] = ESP.getFreeHeap();
+  d["heap_min"] = ESP.getMinFreeHeap();
+  d["reset"] = motivoReset();
+  d["mill_ok"] = millOk();
+  d["dirigera_ok"] = dirigeraOk();
+  d["mqtt_reconnects"] = mqRiconnessioni;
+  d["last_err"] = ultimoErroreTesto();
+  d["last_err_age_s"] = ultimoErroreEta();
+}
+
+String durataTesto(unsigned long s) {
+  unsigned long g = s / 86400, h = s % 86400 / 3600, m = s % 3600 / 60;
+  return (g ? String(g) + " g " : String()) + String(h) + " h " + String(m) + " min";
+}
+
+String testoDiagnostica() {
+  String s = "Diagnostica ESP32\nFirmware: " FW_VERSION;
+  s += "\nIP: " + WiFi.localIP().toString() + ", segnale Wi-Fi " + String(WiFi.RSSI()) + " dBm";
+  s += "\nAcceso da: " + durataTesto(millis() / 1000UL);
+  s += "\nMemoria libera: " + String(ESP.getFreeHeap()) + " byte (minimo " + String(ESP.getMinFreeHeap()) + ")";
+  s += "\nUltimo riavvio: " + String(motivoReset());
+  s += "\nStufa Mill: " + String(millOk() ? "ok" : "non risponde");
+  s += "\nDIRIGERA: " + String(dirigeraOk() ? "ok" : "non risponde");
+  s += "\nMQTT: " + String(!mqAbilitato() ? "non configurato" : mqtt.connected() ? "collegato" : "non collegato") +
+       ", riconnessioni " + String(mqRiconnessioni);
+  s += "\nUltimo errore: " + (ultimoErrore.length() ? ultimoErroreTesto() + " (" + durataTesto(ultimoErroreEta()) + " fa)" : String("nessuno"));
+  return s;
+}
+
+// ---------------------------------------------------------------- RESOCONTO SETTIMANALE
+String settDataLunedi() {
+  if (!sett.lunedi) return "";
+  time_t t = (time_t)sett.lunedi * 86400 + 43200;
+  struct tm tt; gmtime_r(&t, &tt);
+  char b[8]; snprintf(b, sizeof(b), "%02d/%02d", tt.tm_mday, tt.tm_mon + 1);
+  return String(b);
+}
+
+String testoResoconto() {
+  double kwh = sett.wh / 1000.0, eur = kwh * prezzo;
+  String s = "Resoconto settimana" + (sett.lunedi ? " dal " + settDataLunedi() : String()) + "\n";
+  s += "Consumo: " + String(kwh, 2) + " kWh (" + String(eur, 2) + " €)";
+  if (sett.precValida) {
+    double d = kwh - sett.precWh / 1000.0;
+    s += "\nSettimana prima: " + String(sett.precWh / 1000.0, 2) + " kWh (" + String(sett.precEur, 2) + " €), differenza " +
+         (d >= 0 ? "+" : "") + String(d, 2) + " kWh";
+    if (sett.precWh > 0) s += " (" + String(d >= 0 ? "+" : "") + String(d * 100000.0 / sett.precWh, 0) + "%)";
+  } else {
+    s += "\nSettimana prima: nessun dato";
+  }
+  s += "\nRiscaldamento: " + String(sett.minScalda / 60) + " h " + String(sett.minScalda % 60) + " min";
+  if (sett.nT)
+    s += "\nTemperatura stanza: media " + String(sett.sommaT / sett.nT, 1) + " °C, minima " + String(sett.tMin, 1) + " °C, massima " +
+         String(sett.tMax, 1) + " °C";
+  else
+    s += "\nTemperatura stanza: nessun dato";
+  return s;
+}
+
+void settimanaJson(JsonDocument &d) {
+  double kwh = sett.wh / 1000.0;
+  d["kwh"] = serialized(String(kwh, 3));
+  d["eur"] = serialized(String(kwh * prezzo, 2));
+  d["ore_scalda"] = serialized(String(sett.minScalda / 60.0, 2));
+  if (sett.nT) {
+    d["t_media"] = serialized(String(sett.sommaT / sett.nT, 1));
+    d["t_min"] = serialized(String(sett.tMin, 1));
+    d["t_max"] = serialized(String(sett.tMax, 1));
+  } else {
+    d["t_media"] = nullptr; d["t_min"] = nullptr; d["t_max"] = nullptr;
+  }
+  if (sett.precValida) {
+    d["prec_kwh"] = serialized(String(sett.precWh / 1000.0, 3));
+    d["prec_eur"] = serialized(String(sett.precEur, 2));
+  } else {
+    d["prec_kwh"] = nullptr; d["prec_eur"] = nullptr;
+  }
+}
+
+// ---------------------------------------------------------------- RIAVVIO COMANDATO
+unsigned long riavvioAlle = 0;       // millis() a cui riavviare, 0 = nessun riavvio
+bool riavvioOfflineInviato = false;
+
+void richiediRiavvio() { riavvioAlle = millis() + 2000UL; if (!riavvioAlle) riavvioAlle = 1; riavvioOfflineInviato = false; }
+
+String cmdRiavvia() {
+  // protezione: un comando "riavvia" rimasto nel broker non deve far riavviare di continuo
+  if (millis() < 60000UL) return "ESP32 appena avviato: riavvio ignorato, riprova tra un minuto.";
+  richiediRiavvio();
+  return "Riavvio in corso";
+}
+
+void riavvioLoop() {
+  if (!riavvioAlle) return;
+  if (!riavvioOfflineInviato) {     // dopo la risposta: online = "0" come il testamento (LWT)
+    riavvioOfflineInviato = true;
+    if (mqtt.connected()) { mqtt.publish(mqTopic("online").c_str(), "0", true); mqtt.loop(); }
+  }
+  if ((long)(millis() - riavvioAlle) < 0) return;
+  salvaTutto();
+  if (mqtt.connected()) mqtt.disconnect();
+  delay(200);
+  ESP.restart();
+}
+
+// ---------------------------------------------------------------- AGGIORNAMENTO DA INTERNET (GitHub Pages)
+// Solo su comando ("aggiorna"). Il controllo della versione disponibile avviene all'avvio e una volta al giorno.
+const char *AGG_JSON_URL = "https://armandopastina-prog.github.io/stufa/firmware/version.json";
+const char *CA_AGGIORNA = PEM_ISRG_X1 PEM_ROOT_YR PEM_DIGICERT_G2 PEM_DIGICERT_GLOBAL PEM_USERTRUST_RSA;
+String verDisponibile, aggUrl, aggMd5, aggStato = "ok";
+size_t aggSize = 0;
+bool aggDaFare = false, aggControllato = false;
+unsigned long aggUltimoControllo = 0;
+
+String httpErrore(int rc) { return "HTTP " + String(rc) + (rc < 0 ? " " + HTTPClient::errorToString(rc) : String()); }
+
+// Legge version.json. Ritorna "" se ok, altrimenti il testo dell'errore.
+String aggLeggiVersione() {
+  dgClient.stop();   // libera memoria per il TLS (l'hub si ricollega da solo)
+  WiFiClientSecure c;
+  c.setCACert(CA_AGGIORNA);
+  c.setHandshakeTimeout(10);
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(10000);
+  if (!http.begin(c, AGG_JSON_URL)) return "indirizzo di version.json non valido";
+  int rc = http.GET();
+  if (rc != 200) { http.end(); return "version.json " + httpErrore(rc); }
+  JsonDocument d;
+  DeserializationError e = deserializeJson(d, http.getString());
+  http.end();
+  if (e) return String("version.json non valido: ") + e.c_str();
+  String ver = d["ver"] | "", url = d["url"] | "", md5 = d["md5"] | "";
+  long size = d["size"] | 0L;
+  md5.toLowerCase();
+  if (ver.isEmpty() || !url.startsWith("https://") || md5.length() != 32 || size <= 0) return "version.json incompleto";
+  verDisponibile = ver; aggUrl = url; aggMd5 = md5; aggSize = size;
+  return "";
+}
+
+// Controllo periodico (solo lettura): avvisa una volta su Telegram se c'e' una versione nuova.
+void aggControlla() {
+  aggControllato = true;
+  aggUltimoControllo = millis();
+  String err = aggLeggiVersione();
+  if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
+  mqAggPubblica = true;
+  Serial.printf("[AGG] controllo: %s, disponibile %s\n", err.isEmpty() ? "ok" : err.c_str(), verDisponibile.c_str());
+  if (err.isEmpty() && verDisponibile != FW_VERSION && tgOwner.length() &&
+      (prefs.isKey("aggAvv") ? prefs.getString("aggAvv", "") : String()) != verDisponibile) {
+    if (tgInvia(tgOwner, "Nuova versione " + verDisponibile + " disponibile (installata " FW_VERSION "): scrivi aggiorna per installarla."))
+      prefs.putString("aggAvv", verDisponibile);
+  }
+}
+
+void aggControllaLoop() {
+  struct tm t;
+  if (millis() < 60000UL || !oraLocale(t)) return;   // serve l'ora esatta per verificare il certificato
+  if (!aggControllato || millis() - aggUltimoControllo > 24UL * 3600000UL) aggControlla();
+}
+
+String cmdVersione() {
+  String err = aggLeggiVersione();
+  aggControllato = true; aggUltimoControllo = millis();
+  if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
+  mqAggPubblica = true;
+  return "Versione installata: " FW_VERSION "\nDisponibile: " +
+         (err.isEmpty() ? verDisponibile + (verDisponibile == FW_VERSION ? " (già aggiornato)" : " (scrivi aggiorna per installarla)")
+                        : "controllo non riuscito (" + err + ")");
+}
+
+String cmdAggiorna() {
+  if (millis() < 60000UL) return "ESP32 appena avviato: riprova tra un minuto.";
+  if (aggDaFare || aggStato == "in_corso") return "Aggiornamento già in corso.";
+  String err = aggLeggiVersione();
+  aggControllato = true; aggUltimoControllo = millis();
+  if (err.length()) { aggStato = "errore: " + err; mqAggPubblica = true; return "Controllo aggiornamento non riuscito: " + err; }
+  if (verDisponibile == FW_VERSION) { aggStato = "ok"; mqAggPubblica = true; return "Già aggiornato (versione " FW_VERSION ")."; }
+  aggDaFare = true;
+  aggStato = "in_corso";
+  mqAggPubblica = true;
+  return "Aggiornamento a " + verDisponibile + " in corso (circa un minuto).";
+}
+
+// Scarica il .bin e lo scrive nella partizione OTA libera. Ritorna "" se ok.
+String aggScarica() {
+  tgReset(); dgClient.stop();   // libera memoria: chiude le altre connessioni TLS tranne l'MQTT
+  WiFiClientSecure c;
+  c.setCACert(CA_AGGIORNA);
+  c.setHandshakeTimeout(10);
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(15000);
+  if (!http.begin(c, aggUrl)) return "indirizzo del firmware non valido";
+  int rc = http.GET();
+  if (rc != 200) { http.end(); return "download " + httpErrore(rc); }
+  int len = http.getSize();
+  if (len > 0 && (size_t)len != aggSize) { http.end(); return "dimensione diversa da version.json (" + String(len) + " invece di " + String(aggSize) + ")"; }
+  if (!Update.begin(aggSize)) { http.end(); return String("spazio non sufficiente: ") + Update.errorString(); }
+  Update.setMD5(aggMd5.c_str());
+  WiFiClient *s = http.getStreamPtr();
+  static uint8_t buf[1024];
+  size_t scritti = 0;
+  unsigned long ultimo = millis();
+  while (scritti < aggSize) {
+    size_t disp = s->available();
+    if (disp) {
+      size_t n = s->readBytes(buf, min(min(disp, sizeof(buf)), aggSize - scritti));
+      if (n == 0) continue;
+      if (Update.write(buf, n) != n) { String e = String("scrittura: ") + Update.errorString(); Update.abort(); http.end(); return e; }
+      scritti += n;
+      ultimo = millis();
+    } else {
+      if (!s->connected() || millis() - ultimo > 20000UL) break;
+      delay(2);
+    }
+    if (mqtt.connected()) mqtt.loop();
+  }
+  http.end();
+  if (scritti != aggSize) { Update.abort(); return "download incompleto (" + String(scritti) + " di " + String(aggSize) + " byte)"; }
+  if (!Update.end()) return String("verifica non riuscita: ") + Update.errorString();   // qui controlla l'MD5
+  if (!Update.isFinished()) return "aggiornamento incompleto";
+  return "";
+}
+
+void mqPubblicaAgg();
+
+void aggLoop() {
+  if (!aggDaFare) return;
+  aggDaFare = false;
+  if (mqtt.connected()) mqPubblicaAgg();
+  Serial.printf("[AGG] scarico %s (%u byte)\n", verDisponibile.c_str(), (unsigned)aggSize);
+  String err = aggScarica();
+  String msg;
+  if (err.isEmpty()) {
+    aggStato = "ok";
+    msg = "Aggiornamento a " + verDisponibile + " completato: riavvio.";
+    richiediRiavvio();   // salva i dati (punto C) e riavvia
+  } else {
+    aggStato = "errore: " + err;
+    msg = "Aggiornamento non riuscito: " + err + ". Resta installata la versione " FW_VERSION ".";
+    segnalaErrore("Aggiornamento", err);
+  }
+  Serial.printf("[AGG] %s\n", msg.c_str());
+  mqAggPubblica = true;
+  if (mqtt.connected()) { mqRispondi(msg); mqPubblicaAgg(); }
+  tgAvvisa(msg);
+}
+
+// ---------------------------------------------------------------- PUBBLICAZIONE MQTT di diag, settimana, aggiornamento
+void mqPubblicaAgg() {
+  mqAggPubblica = false;
+  JsonDocument d;
+  d["ver_installata"] = FW_VERSION;
+  d["ver_disponibile"] = verDisponibile.length() ? verDisponibile.c_str() : nullptr;
+  d["stato"] = aggStato;
+  String s; serializeJson(d, s);
+  mqtt.publish(mqTopic("aggiornamento").c_str(), s.c_str(), true);
+}
+
+void mqDiagSeServe() {
+  if (mqAggPubblica) mqPubblicaAgg();
+  if (mqDiagUltima && millis() - mqDiagUltima < 60000UL) return;
+  mqDiagUltima = millis();
+  if (!mqDiagUltima) mqDiagUltima = 1;
+  String s;
+  { JsonDocument d; diagJson(d); serializeJson(d, s); }
+  mqtt.publish(mqTopic("diag").c_str(), s.c_str(), true);
+  s = "";
+  { JsonDocument d; settimanaJson(d); serializeJson(d, s); }
+  mqtt.publish(mqTopic("settimana").c_str(), s.c_str(), true);
+}
+
+// Grafico SVG delle ultime 24 ore per la pagina web
+void svgStoria(String &h, const std::function<void(bool)> &svuota) {
+  int lo = INT16_MAX, hi = INT16_MIN;
+  for (int k = 0; k < stConta; k++) {
+    int16_t a = stTemp[stIdx(k)], b = stObj[stIdx(k)];
+    if (a != ST_NULLO) { lo = min(lo, (int)a); hi = max(hi, (int)a); }
+    if (b != ST_NULLO) { lo = min(lo, (int)b); hi = max(hi, (int)b); }
+  }
+  if (lo > hi) { h += "<small>Nessun dato ancora: il primo punto arriva entro 10 minuti.</small>"; return; }
+  lo -= 5; hi += 5;
+  if (hi - lo < 20) { int c = (hi + lo) / 2; lo = c - 10; hi = c + 10; }
+  auto px = [](int k, int conta) { return (ST_N - conta + k) * 476 / (ST_N - 1) + 2; };
+  auto py = [lo, hi](int v) { return 8 + (hi - v) * 104 / (hi - lo); };
+  h += "<svg viewBox='0 0 480 150' style='width:100%;height:auto;display:block'>"
+       "<rect x='0' y='120' width='480' height='28' fill='#f6f1e4'/>";
+  // barre: frazione del periodo in cui la stufa scaldava
+  h += "<path fill='#eaa53c' d='";
+  for (int k = 0; k < stConta; k++) {
+    uint8_t s = stSc[stIdx(k)];
+    if (s == 255 || s == 0) continue;
+    int alt = max(1, s * 28 / 100);
+    h += "M" + String(px(k, stConta) - 1) + " 148v-" + alt + "h3v" + alt + "z";
+    svuota(false);
+  }
+  h += "'/>";
+  for (int serie = 0; serie < 2; serie++) {
+    h += serie ? "<path fill='none' stroke='#a69a64' stroke-width='1.5' stroke-dasharray='4 3' d='"
+               : "<path fill='none' stroke='#22201b' stroke-width='2' stroke-linejoin='round' d='";
+    bool penna = false;
+    for (int k = 0; k < stConta; k++) {
+      int16_t v = serie ? stObj[stIdx(k)] : stTemp[stIdx(k)];
+      if (v == ST_NULLO) { penna = false; continue; }
+      h += (penna ? "L" : "M") + String(px(k, stConta)) + " " + String(py(v)) + " ";
+      penna = true;
+      svuota(false);
+    }
+    h += "'/>";
+  }
+  h += "<g font-size='11' fill='#7a7465'><text x='4' y='17'>" + String(hi / 10.0, 1) + "&deg;</text>"
+       "<text x='4' y='110'>" + String(lo / 10.0, 1) + "&deg;</text>"
+       "<text x='4' y='138'>24 h fa</text><text x='476' y='138' text-anchor='end'>ora</text></g></svg>"
+       "<small>&#9473; stanza &nbsp; &#9476; obiettivo &nbsp; <span style='color:#eaa53c'>&#9646;</span> stufa accesa</small>";
+  svuota(true);
+}
+
+const char PAGINA_TESTA[] PROGMEM =
+  "<!doctype html><html><head><meta charset='utf-8'>"
+  "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+  "<meta http-equiv='refresh' content='30'><title>Stufa camera</title><style>"
+  "*{box-sizing:border-box}"
+  "body{margin:0;background:#fbf8f1;color:#22201b;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}"
+  ".w{max-width:520px;margin:0 auto;padding:16px 14px 32px}"
+  ".c{background:#fffdf8;border:1px solid #ece6d8;border-radius:20px;padding:16px 14px;margin:0 0 14px}"
+  "h3{margin:0 0 10px;font-size:17px}"
+  ".top{background:#c9d3cc;border-radius:22px;padding:20px 22px;margin:0 0 14px}"
+  ".top .n{font-size:17px;font-weight:600}"
+  ".top .t{font-size:64px;font-weight:300;line-height:1.1;margin:6px 0 2px}"
+  ".top .u{color:#3d4a42;margin:0 0 12px}"
+  ".pl{display:inline-block;border-radius:999px;padding:6px 14px;font-size:15px;font-weight:600;background:#fffdf8;color:#5b574d}"
+  ".pl.scalda{background:#fcebd2;color:#b06d0e}"
+  ".pl.sicura{background:#f6dcd6;color:#9c3a2a}"
+  ".sub{font-size:14px;color:#5b574d;margin-top:10px}"
+  ".modi{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;margin:0 0 10px}"
+  ".m{border-radius:18px;padding:12px 4px 14px;text-align:center;border:2px solid transparent}"
+  ".m .l{font-weight:600;font-size:15px}"
+  ".m input{width:100%;min-width:0;border:0;background:transparent;text-align:center;font-size:28px;font-weight:300;color:#22201b;padding:4px 0;margin:4px 0 0;-moz-appearance:textfield;appearance:textfield}"
+  ".m input::-webkit-inner-spin-button,.m input::-webkit-outer-spin-button{-webkit-appearance:none;margin:0}"
+  ".m .g{font-size:12px;font-weight:600;height:16px;text-transform:uppercase;letter-spacing:.04em}"
+  ".C{background:#fcebd2}.C .l,.C .g{color:#b8790f}.C.on{border-color:#eaa53c}"
+  ".S{background:#e9dbe3}.S .l,.S .g{color:#83536f}.S.on{border-color:#a9789b}"
+  ".A{background:#e5eedb}.A .l,.A .g{color:#4f7d33}.A.on{border-color:#7fb25d}"
+  "button{background:#a69a64;color:#fff;border:0;border-radius:999px;padding:10px 20px;font-size:16px;font-weight:600;cursor:pointer}"
+  "button.sec{background:#fffdf8;color:#6f6640;border:1px solid #d9d1bc}"
+  "select,.gr input{font-size:16px;padding:9px 12px;border:1px solid #ece6d8;border-radius:12px;background:#fbf8f1;color:#22201b}"
+  ".r{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.r select{flex:1;min-width:0}"
+  ".gr{display:grid;grid-template-columns:38px minmax(0,1fr);gap:8px 10px;align-items:center;margin:0 0 12px}"
+  ".gr input{width:100%;min-width:0;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;padding:9px 8px}"
+  ".gr span{font-weight:600}"
+  "small{color:#7a7465}"
+  ".imp{background:transparent;border:1px dashed #ddd5c2;border-radius:20px;padding:14px 16px;font-size:14px;color:#5b574d}"
+  ".imp h3{color:#7a7465;font-size:14px;text-transform:uppercase;letter-spacing:.06em}"
+  ".imp p{margin:8px 0}.imp form{margin:8px 0}.imp select{font-size:14px}.imp button{font-size:14px;padding:8px 16px}"
+  ".err{color:#9c3a2a;background:#f6dcd6;border-radius:12px;padding:10px 12px}"
+  ".kv{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;font-size:15px}.kv b{font-weight:600;text-align:right}"
+  ".c input[type=date]{flex:1;min-width:0;font-size:16px;padding:9px 12px;border:1px solid #ece6d8;border-radius:12px;background:#fbf8f1;color:#22201b}"
+  ".op{display:grid;grid-template-columns:minmax(0,1fr) 96px;gap:6px 10px;align-items:center;margin:8px 0}"
+  ".op input[type=number]{width:100%;font-size:14px;padding:7px 8px;border:1px solid #ece6d8;border-radius:10px;background:#fbf8f1;color:#22201b}"
+  "</style></head><body><div class='w'>";
+
+void paginaHome() {
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/html", "");
+  server.sendContent_P(PAGINA_TESTA);
+  String h;
+  h.reserve(2200);
+  auto svuota = [&h](bool sempre) { if (sempre || h.length() > 1500) { server.sendContent(h); h = ""; } };
+
+  if (token.isEmpty()) {
+    h += "<div class='top'><div class='n'>Stanza da letto</div>"
+         "<p>L'ESP32 non &egrave; ancora collegato all'hub DIRIGERA.</p>"
+         "<form method='post' action='/abbina'><button>Collega DIRIGERA</button></form>"
+         "<p class='sub'>Dopo aver premuto, hai 60 secondi per premere il pulsante sul retro dell'hub.</p></div>";
+  } else {
+    char modo = modoAttuale();
+    // riquadro in alto: temperatura e stato della stufa
+    const char *cls = stato == RISCALDA ? "scalda" : (stato == SICURA || stato == FINESTRA) ? "sicura" : "";
+    const char *testoPill = stato == RISCALDA ? "Sta scaldando" : stato == RIPOSO ? "In pausa" : stato == SICURA ? "Modalit&agrave; sicura"
+                          : stato == MANUALE ? "Controllo automatico spento" : stato == FINESTRA ? "Finestra aperta" : "In avvio";
+    h += "<div class='top'><div class='n'>Stanza da letto</div><div class='t'>" +
+         (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) + "&deg;</div><div class='u'>";
+    h += isnan(umidita) ? String("&nbsp;") : "Umidit&agrave; " + String(umidita, 0) + "%";
+    h += String("</div><span class='pl ") + cls + "'>" + testoPill + "</span>";
+    struct tm ora;
+    String pc = prossimoCambio();
+    h += "<div class='sub'>" + (oraLocale(ora) ? String(GIORNI[(ora.tm_wday + 6) % 7]) + " " + hhmm(ora.tm_hour * 60 + ora.tm_min)
+                                                : String("Ora non ancora sincronizzata")) +
+         " &middot; " + nomeModo(modo) + " " + String(tempModo(modo), 1) + "&deg;" +
+         (sostituisci ? " (sostituita)" : "") + (pc.length() ? "<br>Prossimo cambio: " + pc : String());
+    if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
+    if (anticipoInCorso)
+      h += "<br><b>Avvio anticipato</b>: gi&agrave; a " + String(tempModo(anticipoModo), 1) + "&deg; per " + nomeModo(anticipoModo) +
+           " delle " + hhmm(anticipoOra);
+    if (finestraAttiva) {
+      long resto = ((long)FINESTRA_MS - (long)(millis() - finestraInizio)) / 1000;
+      h += "<br><b>Finestra aperta</b>: pausa fino alle " + oraTra(resto > 0 ? resto : 0);
+    }
+    h += "</div></div>";
+    svuota(true);
+
+    // grafico ultime 24 ore
+    h += "<div class='c'><h3>Ultime 24 ore</h3>";
+    svgStoria(h, svuota);
+    h += "</div>";
+
+    // consumi
+    h += "<div class='c'><h3>Consumi (stima)</h3><div class='kv'>"
+         "<span>Oggi</span><b>" + String(whOggi / 1000.0, 2) + " kWh &middot; " + String(whOggi / 1000.0 * prezzo, 2) + " &euro;</b>"
+         "<span>Ieri</span><b>" + String(whIeri / 1000.0, 2) + " kWh &middot; " + String(whIeri / 1000.0 * prezzo, 2) + " &euro;</b>"
+         "<span>Potenza ora</span><b>" + String(potenzaUtile, 0) + " W</b>"
+         "<span>Velocit&agrave; di riscaldamento</span><b>" + String(velocita, 1) + " &deg;C/h</b></div></div>";
+    svuota(false);
+
+    // vacanza
+    h += "<form method='post' action='/vacanza' class='c'><h3>Vacanza</h3>";
+    if (vacanzaFino.length())
+      h += "<p style='margin:0'>Attiva fino al <b>" + dataIt(vacanzaFino) + "</b> compreso: solo antigelo " + String(antigelo, 1) + "&deg;.</p>";
+    else
+      h += "<small>Fino al giorno scelto (compreso) la stufa tiene solo l'antigelo (" + String(antigelo, 1) +
+           "&deg;), poi torna al programma da sola.</small>";
+    h += "<div class='r' style='margin-top:10px'><input type='date' name='d' value='" + vacanzaFino + "' min='" + oggiISO() +
+         "'><button>Imposta</button>";
+    if (vacanzaFino.length()) h += "<button class='sec' name='off' value='1'>Annulla</button>";
+    h += "</div></form>";
+    svuota(false);
+
+    // tre schede delle modalita', con le temperature modificabili
+    h += "<form method='post' action='/temp' class='c'><h3>Temperature</h3><div class='modi'>";
+    const char lettere[3] = {'C', 'S', 'A'};
+    const char *campi[3] = {"c", "s", "a"};
+    for (int i = 0; i < 3; i++) {
+      char l = lettere[i];
+      h += String("<label class='m ") + l + (modo == l ? " on" : "") + "'><div class='l'>" + nomeModo(l) + "</div>"
+           "<input name='" + campi[i] + "' type='number' inputmode='decimal' step='0.5' min='5' max='28' value='" + String(tempModo(l), 1) +
+           "'><div class='g'>" + (modo == l ? "Corrente" : "") + "</div></label>";
+    }
+    h += "</div><button>Salva</button></form>";
+    svuota(false);
+
+    // sostituisci
+    h += "<form method='post' action='/sost' class='c'><h3>Sostituisci fino al prossimo cambio</h3><div class='r'><select name='m'>";
+    h += String("<option value=''") + (sostituisci ? "" : " selected") + ">Segui il programma</option>";
+    for (char l : lettere)
+      h += String("<option value='") + l + "'" + (sostituisci == l ? " selected" : "") + ">" + nomeModo(l) + "</option>";
+    h += "</select><button>Applica</button></div></form>";
+    svuota(false);
+
+    // programma settimanale
+    h += "<form method='post' action='/prog' class='c'><h3>Programma settimanale</h3>"
+         "<small>Ora di inizio + lettera: C = Comfort, S = Sonno, A = Assente</small><div class='gr' style='margin-top:10px'>";
+    for (int g = 0; g < 7; g++) {
+      h += String("<span>") + GIORNI[g] + "</span><input name='d" + g + "' value='" + prog[g] + "'>";
+      svuota(false);
+    }
+    h += "</div><button>Salva programma</button></form>";
+    svuota(true);
+
+    // impostazioni
+    h += "<div class='imp'><h3>Impostazioni</h3><form method='post' action='/sensore'>Termometro<div class='r' style='margin-top:6px'><select name='s'>";
+    for (int i = 0; i < nSens; i++) {
+      h += "<option value='" + sensIds[i] + "'" + (sensIds[i] == sensorId ? " selected" : "") + ">" +
+           sensNomi[i] + " - " + String(sensTemp[i], 1) + " &deg;C</option>";
+      svuota(false);
+    }
+    h += "</select><button class='sec'>Usa questo</button></div></form>";
+    h += "<form method='post' action='/aggiorna'><button class='sec'>Aggiorna elenco termometri</button></form>";
+    h += "<form method='post' action='/opzioni'><div class='op'>"
+         "<label>Antigelo in vacanza (&deg;C)</label><input type='number' name='antigelo' step='0.5' min='5' max='15' value='" + String(antigelo, 1) + "'>"
+         "<label>Avviso se la stanza scende sotto (&deg;C)</label><input type='number' name='allarme' step='0.5' min='0' max='25' value='" + String(allarmeMin, 1) + "'>"
+         "<label>Prezzo energia (&euro;/kWh)</label><input type='number' name='prezzo' step='0.001' min='0' max='2' value='" + String(prezzo, 3) + "'>"
+         "<label><input type='checkbox' name='ant'" + (anticipoOn ? " checked" : "") + "> Avvio anticipato</label><span></span>"
+         "<label><input type='checkbox' name='fin'" + (finestraOn ? " checked" : "") + "> Pausa se la finestra &egrave; aperta</label><span></span>"
+         "</div><button class='sec'>Salva impostazioni</button></form>";
+    svuota(false);
+    h += "<p>Telegram: " + (tgOwner.length() ? "collegato a " + tgOwner : String("scrivi /start al bot")) + "</p>";
+    if (tgOwner.length()) h += "<form method='post' action='/tgreset'><button class='sec'>Scollega Telegram</button></form>";
+    h += "<p>MQTT: " + (!mqAbilitato() ? String("non configurato")
+                        : mqtt.connected() ? String("collegato")
+                        : "non collegato (" + mqMotivo + ")") + "</p>";
+    h += String("<form method='post' action='/attivo'><button class='sec'>") +
+         (attivo ? "Spegni controllo automatico" : "Riaccendi controllo automatico") + "</button></form>";
+    svuota(false);
+    // diagnostica
+    h += "<h3 style='margin-top:16px'>Diagnostica</h3><div class='kv' style='font-size:14px'>"
+         "<span>Firmware</span><b>" FW_VERSION "</b>"
+         "<span>Versione disponibile</span><b>" + (verDisponibile.length() ? verDisponibile : String("--")) + "</b>"
+         "<span>Aggiornamento</span><b>" + aggStato + "</b>"
+         "<span>IP</span><b>" + WiFi.localIP().toString() + "</b>"
+         "<span>Segnale Wi-Fi</span><b>" + String(WiFi.RSSI()) + " dBm</b>"
+         "<span>Acceso da</span><b>" + durataTesto(millis() / 1000UL) + "</b>"
+         "<span>Memoria libera</span><b>" + String(ESP.getFreeHeap()) + " B</b>"
+         "<span>Memoria minima</span><b>" + String(ESP.getMinFreeHeap()) + " B</b>"
+         "<span>Ultimo riavvio</span><b>" + motivoReset() + "</b>"
+         "<span>Stufa Mill</span><b>" + (millOk() ? "ok" : "non risponde") + "</b>"
+         "<span>DIRIGERA</span><b>" + (dirigeraOk() ? "ok" : "non risponde") + "</b>"
+         "<span>Riconnessioni MQTT</span><b>" + String(mqRiconnessioni) + "</b>"
+         "<span>Ultimo errore</span><b>" + (ultimoErrore.length() ? durataTesto(ultimoErroreEta()) + " fa" : String("nessuno")) + "</b>"
+         "</div>";
+    svuota(false);
+  }
+  if (ultimoErrore.length())
+    h += "<p class='err'>Ultimo errore (" + erroreOra + "): " + ultimoErrore + "</p>";
+  if (!token.isEmpty()) h += "</div>";
+  h += "</div></body></html>";
+  svuota(true);
+  server.sendContent("");   // fine della risposta a blocchi
+}
+
+void redirectHome() { server.sendHeader("Location", "/"); server.send(303); }
+
+void setupWeb() {
+  server.on("/", HTTP_GET, paginaHome);
+  server.on("/abbina", HTTP_POST, []() {
+    server.send(200, "text/html", "<meta charset='utf-8'><p>Premi ora il pulsante sul retro del DIRIGERA. "
+                                  "Torna alla <a href='/'>pagina principale</a> tra un minuto.</p>");
+    abbinaDirigera();
+    trovaSensore();
+  });
+  server.on("/sensore", HTTP_POST, []() {
+    String id = server.arg("s");
+    for (int i = 0; i < nSens; i++) {
+      if (sensIds[i] == id) {
+        sensorId = id; sensorName = sensNomi[i];
+        prefs.putString("sensor", id);
+        tempStanza = NAN; umidita = NAN; ultimaLettura = 0; ultimoPoll = 0;
+      }
+    }
+    redirectHome();
+  });
+  server.on("/aggiorna", HTTP_POST, []() { trovaSensore(); redirectHome(); });
+  server.on("/temp", HTTP_POST, []() {
+    float c = server.arg("c").toFloat(), s = server.arg("s").toFloat(), a = server.arg("a").toFloat();
+    if (c >= 5 && c <= 28) { tComfort = c; prefs.putFloat("tC", c); }
+    if (s >= 5 && s <= 28) { tSonno = s; prefs.putFloat("tS", s); }
+    if (a >= 5 && a <= 28) { tAssente = a; prefs.putFloat("tA", a); }
+    ultimoPoll = 0;
+    redirectHome();
+  });
+  server.on("/sost", HTTP_POST, []() {
+    String m = server.arg("m");
+    impostaSost(m.length() == 1 ? m[0] : 0);
+    ultimoPoll = 0;
+    redirectHome();
+  });
+  server.on("/prog", HTTP_POST, []() {
+    bool tuttiValidi = true;
+    for (int g = 0; g < 7; g++) {
+      String s = server.arg("d" + String(g));
+      s.trim(); s.toUpperCase();
+      if (progValido(s)) { prog[g] = s; prefs.putString(("p" + String(g)).c_str(), s); }
+      else { tuttiValidi = false; segnalaErrore("Programma", String("programma di ") + GIORNI[g] + " non valido, non salvato"); }
+    }
+    if (tuttiValidi) erroreRisolto("Programma");
+    ultimoPoll = 0;
+    redirectHome();
+  });
+  server.on("/attivo", HTTP_POST, []() {
+    impostaAttivo(!attivo);
+    redirectHome();
+  });
+  server.on("/vacanza", HTTP_POST, []() {
+    String d = server.arg("d");
+    String r = server.hasArg("off") ? cmdVacanza("off") : d.length() ? cmdVacanza(d) : esito(false, "scegli il giorno di fine vacanza");
+    if (esitoOk) erroreRisolto("Impostazioni"); else segnalaErrore("Impostazioni", r);
+    redirectHome();
+  });
+  server.on("/opzioni", HTTP_POST, []() {
+    bool tutto = true;
+    auto prova = [&tutto](const String &r) { if (!esitoOk) { tutto = false; segnalaErrore("Impostazioni", r); } };
+    if (server.hasArg("antigelo")) prova(cmdAntigelo(server.arg("antigelo")));
+    if (server.hasArg("allarme")) prova(cmdAllarme(server.arg("allarme")));
+    if (server.hasArg("prezzo")) prova(cmdPrezzo(server.arg("prezzo")));
+    prova(cmdAnticipo(server.hasArg("ant") ? "on" : "off"));
+    prova(cmdFinestra(server.hasArg("fin") ? "on" : "off"));
+    if (tutto) erroreRisolto("Impostazioni");
+    mqForzaPubblica = true;
+    redirectHome();
+  });
+  // storico in JSON (stesso formato del topic MQTT "storia")
+  server.on("/storia", HTTP_GET, []() {
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "application/json", "");
+    BloccoPrint b([](const uint8_t *p, size_t l) { server.sendContent((const char *)p, l); });
+    storiaScrivi(b);
+    b.svuota();
+    server.sendContent("");
+  });
+  // diagnostica e settimana in JSON (stessi dati dei topic MQTT "diag" e "settimana")
+  server.on("/diag", HTTP_GET, []() {
+    JsonDocument d; diagJson(d);
+    String s; serializeJson(d, s);
+    server.send(200, "application/json", s);
+  });
+  server.on("/settimana", HTTP_GET, []() {
+    JsonDocument d; settimanaJson(d);
+    String s; serializeJson(d, s);
+    server.send(200, "application/json", s);
+  });
+  server.on("/tgreset", HTTP_POST, []() {
+    tgOwner = ""; prefs.remove("tgOwner");
+    redirectHome();
+  });
+  server.begin();
+}
+
+// ---------------------------------------------------------------- AGGIORNAMENTO VIA WI-FI (OTA)
+// Durante il caricamento (circa 20-30 s) il resto e' fermo: la stufa resta all'ultima temperatura inviata.
+// Al termine l'ESP32 si riavvia e riprende il controllo da solo.
+void otaSetup() {
+  if (otaPass.isEmpty()) { Serial.println("OTA disattivato (password OTA vuota)"); return; }
+  ArduinoOTA.setHostname("stufa-camera");
+  ArduinoOTA.setPassword(otaPass.c_str());
+  ArduinoOTA.onStart([]() {
+    Serial.println("[OTA] aggiornamento in corso");
+    salvaTutto();
+    // libera memoria: chiude le connessioni TLS
+    if (mqtt.connected()) mqtt.disconnect();
+    mqClient.stop(); tgReset(); dgClient.stop();
+  });
+  ArduinoOTA.onEnd([]() { Serial.println("[OTA] completato, riavvio"); });
+  ArduinoOTA.onError([](ota_error_t e) {
+    Serial.printf("[OTA] errore %u\n", e);
+    segnalaErrore("OTA", "aggiornamento via Wi-Fi non riuscito (errore " + String(e) + ")");
+  });
+  ArduinoOTA.begin();
+  Serial.println("OTA pronto (stufa-camera)");
+}
+
+// ---------------------------------------------------------------- AVVIO
+void setup() {
+  Serial.begin(115200);
+  prefs.begin("stufa", false);
+  segretiCarica();
+  settCarica();
+  token = prefs.getString("token", "");
+  sensorId = prefs.getString("sensor", "");
+  tComfort = prefs.getFloat("tC", 20.0);
+  tSonno = prefs.getFloat("tS", 18.0);
+  tAssente = prefs.getFloat("tA", 18.0);
+  for (int g = 0; g < 7; g++) {
+    String k = "p" + String(g);
+    prog[g] = prefs.isKey(k.c_str()) ? prefs.getString(k.c_str(), "") : "";
+    if (!progValido(prog[g])) prog[g] = g < 5 ? PROG_FERIALE : PROG_FESTIVO;
+  }
+  attivo = prefs.getBool("attivo", true);
+  tgOwner = prefs.isKey("tgOwner") ? prefs.getString("tgOwner", "") : "";
+  if (!attivo) stato = MANUALE;
+  antigelo = prefs.getFloat("antig", 7.0);
+  vacanzaFino = prefs.isKey("vac") ? prefs.getString("vac", "") : "";
+  anticipoOn = prefs.getBool("antic", true);
+  finestraOn = prefs.getBool("finOn", true);
+  prezzo = prefs.getFloat("prezzo", 0.33);
+  allarmeMin = prefs.getFloat("allMin", 15.0);
+  if (prefs.isKey("eOggi")) {
+    whOggi = prefs.getDouble("eOggi", 0);
+    whIeri = prefs.getDouble("eIeri", 0);
+    eGiorno = prefs.getLong("eGiorno", 0);
+  }
+  if (prefs.isKey("velS")) {
+    velN = min((int)(prefs.getBytes("velS", velCampioni, sizeof(velCampioni)) / sizeof(float)), VEL_N);
+    if (velN > 0) { float s = 0; for (int i = 0; i < velN; i++) s += velCampioni[i]; velocita = s / velN; }
+  }
+  for (float &x : letture) x = NAN;
+  Serial.printf("Avvio: firmware %s, motivo del reset = %s, segreti %s\n", FW_VERSION, motivoReset(),
+                segretiMigrati ? "salvati in memoria da config.h" : "gia' in memoria");
+
+  dgClient.setInsecure();             // l'hub usa un certificato autofirmato
+  dgClient.setHandshakeTimeout(8);    // secondi
+  tgClient.setInsecure();
+  tgClient.setHandshakeTimeout(8);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setHostname("stufa-camera");
+  WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+  Serial.print("Connessione al Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  Serial.printf("\nCollegato. Apri http://%s nel browser\n", WiFi.localIP().toString().c_str());
+  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
+  setupWeb();
+  mqSetup();
+  Serial.println(mqAbilitato() ? "MQTT configurato" : "MQTT non configurato (MQTT_HOST vuoto)");
+  otaSetup();
+  millUltimoOk = dgUltimoOk = millis();
+}
+
+bool avvioAvvisato = false;
+int avvioTentativi = 0;
+
+void loop() {
+  server.handleClient();
+  if (otaPass.length()) ArduinoOTA.handle();
+  riavvioLoop();
+  if (WiFi.status() != WL_CONNECTED) { mqDisconnessoDa = 0; WiFi.reconnect(); delay(1000); return; }
+  if (ultimoPoll == 0 || millis() - ultimoPoll > POLL_SECONDI * 1000UL) {
+    ultimoPoll = millis();
+    ciclo();
+  }
+  if (ultimoMinuto == 0 || millis() - ultimoMinuto >= 60000UL) {
+    ultimoMinuto = millis();
+    campiona();
+  }
+  if (millis() - ultimoTg > tgIntervallo()) {
+    ultimoTg = millis();
+    tgPoll();
+    // avviso di riavvio, una volta, appena ci sono ora esatta e Telegram (al massimo 5 tentativi)
+    struct tm t;
+    if (!avvioAvvisato && tgPronto && tgOwner.length() && oraLocale(t)) {
+      avvioTentativi++;
+      if (tgInvia(tgOwner, String("ESP32 stufa riavviato\nMotivo: ") + motivoReset() + "\nFirmware: " FW_VERSION) || avvioTentativi >= 5)
+        avvioAvvisato = true;
+    }
+  }
+  mqLoop();
+  aggLoop();
+  if (!riavvioAlle && !aggDaFare) aggControllaLoop();
+}
