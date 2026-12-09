@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#fbf8f1">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Stufa camera</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* VOICE: calmo, domestico, come un'app di riscaldamento scandinava
+   IDEA: il pannello di una stanza, con le modalità come cursori colorati
+   PICTURE: grande temperatura della stanza su una "parete" tenue con la stufa disegnata
+   COLOUR: crema caldo, oliva come accento, arancio Comfort, malva Sonno, verde Assente
+   TYPE/LAYOUT: Figtree, una colonna stretta da telefono, schede arrotondate */
+:root{color-scheme:light dark;
+ --bg:light-dark(#fbf8f1,#1c1a16);--card:light-dark(#fffdf8,#26231e);--ink:light-dark(#22201b,#f1ece2);
+ --mute:light-dark(#8a8473,#a59f8f);--line:light-dark(#ece6d8,#3a362e);--olive:#a69a64;--olive2:light-dark(#8f8350,#c3b77e);
+ --wall:light-dark(#c9d3cc,#3b4440);--c:#eaa53c;--cbg:light-dark(#fcebd2,#4a3b22);--s:#a9789b;--sbg:light-dark(#e9dbe3,#3e2f39);
+ --a:#7fb25d;--abg:light-dark(#e5eedb,#2f3a28);--red:#d9573b}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system-ui,sans-serif;overflow-x:clip;-webkit-tap-highlight-color:transparent}
+.wrap{max-width:520px;margin:0 auto;padding:0 0 calc(32px + env(safe-area-inset-bottom))}
+.hero{position:relative;height:300px;background:linear-gradient(180deg,var(--wall),color-mix(in srgb,var(--wall) 70%,var(--bg)));overflow:hidden;padding:calc(16px + env(safe-area-inset-top)) 20px 0}
+.hero svg{position:absolute;inset:auto 0 0 0;width:100%;height:190px}
+.top{position:relative;display:flex;justify-content:space-between;align-items:center;z-index:1}
+.top h1{font-size:20px;font-weight:600;margin:0}
+.dot{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink);background:color-mix(in srgb,var(--card) 80%,transparent);padding:6px 12px;border-radius:99px}
+.dot i{width:8px;height:8px;border-radius:50%;background:var(--mute)}.dot.on i{background:var(--a)}.dot.off i{background:var(--red)}
+.big{position:relative;z-index:1;margin-top:18px}
+.big b{font-size:clamp(56px,18vw,76px);font-weight:500;line-height:1;letter-spacing:-1px}
+.big sup{font-size:22px;vertical-align:top;margin-left:2px}
+.big p{margin:6px 0 0;color:var(--ink);opacity:.75;font-size:15px}
+.chips{position:absolute;left:20px;bottom:16px;display:flex;gap:8px;z-index:1;flex-wrap:wrap}
+.chip{background:var(--card);border-radius:99px;padding:7px 14px;font-size:14px;font-weight:500;box-shadow:0 2px 8px #0001}
+.chip.heat{color:#c4601d}
+.sheet{background:var(--bg);border-radius:26px 26px 0 0;margin-top:-22px;position:relative;padding:22px 18px 0}
+.seg{display:grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
+.seg button{border:0;background:none;font:inherit;font-weight:500;padding:12px;color:var(--mute);min-height:44px}
+.seg button.sel{background:var(--olive);color:#fff;border-radius:12px}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:6px}
+.row .p{font-size:18px;font-weight:500}
+.btn{border:0;font:inherit;font-weight:500;background:var(--olive);color:#fff;padding:11px 18px;border-radius:99px;min-height:44px;box-shadow:0 3px 10px #0002}
+.btn.ghost{background:none;color:var(--olive2);box-shadow:none;border:1.5px solid var(--line)}
+.mode{padding:16px 0 6px}
+.mh{display:flex;justify-content:space-between;align-items:flex-end}
+.mh .t{display:flex;align-items:flex-start;gap:12px}
+.mh .t svg{width:30px;height:30px;margin-top:10px}
+.mh b{font-size:44px;font-weight:400;line-height:1}.mh sup{font-size:18px}
+.mh .lab{text-align:right;font-size:15px}.mh .lab small{display:block;color:var(--mute);font-size:13px}
+.mode.cur .lab span{font-weight:600}
+.track{position:relative;margin-top:12px;height:58px;border-radius:16px;background:var(--tbg)}
+.track input{position:absolute;inset:0;width:100%;height:100%;opacity:0;margin:0;cursor:pointer}
+.fill{position:absolute;left:5px;top:5px;bottom:5px;border-radius:12px;background:var(--tc);pointer-events:none;transition:width .2s}
+.knob{position:absolute;top:50%;width:40px;height:40px;margin:-20px 0 0 -20px;border-radius:50%;background:#fff;border:2px solid var(--tc);pointer-events:none;display:grid;place-items:center;box-shadow:0 2px 6px #0002;transition:left .2s}
+.knob:before{content:"◂ ▸";font-size:11px;color:var(--tc);letter-spacing:-1px}
+.track:focus-within{outline:2px solid var(--olive);outline-offset:3px}
+.grid{display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;align-items:stretch;margin-top:6px}
+.day{display:grid;place-items:center;font-weight:500;font-size:15px}
+.slots{display:flex;gap:5px;overflow-x:auto;padding-bottom:2px}
+.slot{flex:none;width:74px;border-radius:12px;padding:8px;font-size:13px;color:var(--mute);border-top:4px solid var(--k)}
+.slot svg{width:20px;height:20px;display:block;margin-bottom:6px}
+.note{font-size:13px;color:var(--mute);margin:10px 0 0}
+.settings{margin-top:26px;border-top:1px solid var(--line);padding-top:6px}
+summary{cursor:pointer;padding:12px 0;font-weight:500;color:var(--olive2);min-height:44px}
+label{display:block;font-size:14px;color:var(--mute);margin:10px 0 4px}
+input[type=text],input[type=password]{width:100%;font:inherit;font-size:16px;padding:11px 12px;border-radius:12px;border:1.5px solid var(--line);background:var(--card);color:var(--ink)}
+.toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(120px);background:var(--ink);color:var(--bg);padding:12px 18px;border-radius:14px;font-size:15px;max-width:90vw;transition:transform .25s;z-index:9}
+.toast.show{transform:translateX(-50%) translateY(0)}
+dialog{border:0;border-radius:22px;padding:20px;background:var(--card);color:var(--ink);width:min(360px,92vw)}
+dialog::backdrop{background:#0006}
+.pick{display:grid;gap:8px;margin:14px 0}
+.pick button{display:flex;align-items:center;gap:12px;border:0;border-radius:14px;padding:14px;font:inherit;font-weight:500;min-height:52px;color:var(--ink);text-align:left}
+.pick svg{width:24px;height:24px}
+[hidden]{display:none!important}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div class="wrap">
+ <header class="hero">
+  <div class="top"><h1>Stanza da letto</h1><span class="dot" id="conn"><i></i><span>Non collegato</span></span></div>
+  <div class="big"><b id="temp">--</b><sup>°C</sup><p id="sub">In attesa dei dati della stufa</p></div>
+  <svg viewBox="0 0 400 190" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+   <defs><linearGradient id="fl" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#b48a63"/><stop offset="1" stop-color="#8d6a4a"/></linearGradient>
+   <linearGradient id="pn" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="#e9efea"/><stop offset="1" stop-color="#cbd6cf"/></linearGradient>
+   <linearGradient id="gl" x1="0" x2="0" y1="1" y2="0"><stop offset="0" stop-color="#f3a24b" stop-opacity=".55"/><stop offset="1" stop-color="#f3a24b" stop-opacity="0"/></linearGradient></defs>
+   <rect y="150" width="400" height="40" fill="url(#fl)"/><rect y="148" width="400" height="4" fill="#00000014"/>
+   <g id="glow" opacity="0"><rect x="196" y="40" width="148" height="70" rx="10" fill="url(#gl)"/></g>
+   <rect x="200" y="96" width="140" height="52" rx="5" fill="url(#pn)" stroke="#0000001a"/>
+   <rect x="200" y="96" width="140" height="3" rx="1.5" fill="#fff8"/>
+   <rect x="214" y="148" width="6" height="6" fill="#8f9a93"/><rect x="320" y="148" width="6" height="6" fill="#8f9a93"/>
+   <path d="M30 150v-40c0-14 12-24 30-24h60c18 0 30 10 30 24v40z" fill="#c8b6a3"/><rect x="22" y="128" width="140" height="22" rx="6" fill="#b29d88"/>
+   <path d="M48 100c10-10 34-10 44 0l-4 10H52z" fill="#e8ddd0"/>
+   <rect x="366" y="112" width="20" height="38" rx="3" fill="#a17a5c"/><ellipse cx="376" cy="104" rx="16" ry="20" fill="#efe7da"/>
+  </svg>
+  <div class="chips"><span class="chip" id="cMode">--</span><span class="chip" id="cState">--</span><span class="chip" id="cHum" hidden></span></div>
+ </header>
+
+ <main class="sheet">
+  <div class="seg" role="tablist"><button class="sel" id="tModes" role="tab">Modalità</button><button id="tProg" role="tab">Programma</button></div>
+
+  <section id="vModes">
+   <div class="row"><span class="p" id="follow">Programma</span><button class="btn" id="bSost">Sostituisci</button></div>
+   <div id="modes"></div>
+   <p class="note" id="next"></p>
+   <div class="row" style="border:0;margin-top:14px"><span>Controllo automatico</span><button class="btn ghost" id="bAuto">--</button></div>
+  </section>
+
+  <section id="vProg" hidden>
+   <div id="grid"></div>
+   <p class="note">Il programma si modifica dalla pagina dell'ESP32 in casa o con il bot Telegram.</p>
+  </section>
+
+  <details class="settings" id="set">
+   <summary>Collegamento MQTT</summary>
+   <form id="f">
+    <label for="h">Indirizzo del cluster</label><input type="text" id="h" placeholder="xxxx.ala.eu-central-1.emqxsl.com" autocomplete="off" autocapitalize="off">
+    <label for="po">Porta WebSocket sicura</label><input type="text" id="po" inputmode="numeric" value="8084">
+    <label for="u">Utente del telefono</label><input type="text" id="u" autocomplete="username" autocapitalize="off">
+    <label for="pw">Password</label><input type="password" id="pw" autocomplete="current-password">
+    <label for="tb">Topic base</label><input type="text" id="tb" value="stufa/camera" autocapitalize="off">
+    <p class="note">Restano salvati solo su questo telefono.</p>
+    <button class="btn" style="margin:12px 0 20px">Collega</button>
+   </form>
+  </details>
+ </main>
+</div>
+
+<dialog id="dlg"><b style="font-size:18px">Sostituisci fino al prossimo cambio</b><div class="pick" id="pick"></div><button class="btn ghost" id="close" style="width:100%">Annulla</button></dialog>
+<div class="toast" id="toast" role="status"></div>
+
+<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script>
+{
+const ICON={
+ C:'<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="5" fill="#eaa53c"/><g stroke="#eaa53c" stroke-width="2" stroke-linecap="round"><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></g></svg>',
+ S:'<svg viewBox="0 0 24 24"><path d="M15.5 3.5a8.5 8.5 0 1 0 5 13.6A7 7 0 0 1 15.5 3.5z" fill="#a9789b"/></svg>',
+ A:'<svg viewBox="0 0 24 24"><rect x="3" y="7" width="18" height="13" rx="3" fill="#7fb25d"/><path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7" stroke="#7fb25d" stroke-width="2" fill="none"/><path d="M3 12h18" stroke="#fff6" stroke-width="1.5"/></svg>'};
+const M=[{k:'C',n:'Comfort',t:'comfort',c:'var(--c)',b:'var(--cbg)'},{k:'S',n:'Sonno',t:'sonno',c:'var(--s)',b:'var(--sbg)'},{k:'A',n:'Assente',t:'assente',c:'var(--a)',b:'var(--abg)'}];
+const GG=['Lun','Mar','Mer','Gio','Ven','Sab','Dom'];
+const st={};let cli=null,base='stufa/camera';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const toast=m=>{const t=$('toast');t.textContent=m;t.classList.add('show');clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove('show'),2600)};
+const num=v=>{const n=parseFloat(v);return isNaN(n)?null:n};
+const fmt=n=>n==null?'--':n.toFixed(1).replace('.',',');
+const pct=v=>Math.max(0,Math.min(1,(v-5)/23));
+
+function fasce(day){
+ const p=(st.programma||[])[day];if(!p)return [];
+ const r=[...p.matchAll(/(\d\d:\d\d)\s*([CSA])/g)].map(m=>({h:m[1],k:m[2]}));
+ return r.map((x,i)=>({...x,e:(r[i+1]||{h:'00:00'}).h}));
+}
+function orari(k){
+ const d=(new Date().getDay()+6)%7, f=fasce(d).filter(x=>x.k===k).map(x=>x.h+' - '+x.e);
+ return f.join(', ');
+}
+function renderModes(){
+ const cur=(st.modo||'')[0];
+ $('modes').innerHTML=M.map(m=>{const v=num(st[m.t]);const p=pct(v??18);return `
+  <div class="mode${cur===m.k?' cur':''}" style="--tc:${m.c};--tbg:${m.b}">
+   <div class="mh"><div class="t">${ICON[m.k]}<div><b>${fmt(v)}</b><sup>°C</sup></div></div>
+   <div class="lab"><span>${cur===m.k?'Corrente':m.n}</span><small>${cur===m.k?m.n+' · ':''}${esc(orari(m.k))}</small></div></div>
+   <div class="track"><div class="fill" style="width:calc(${p*100}% - ${p*10}px + 20px)"></div><div class="knob" style="left:calc(${p*100}% * .9 + 5% )"></div>
+   <input type="range" min="5" max="28" step="0.5" value="${v??18}" data-t="${m.t}" aria-label="Temperatura ${m.n}"></div>
+  </div>`}).join('');
+}
+function renderGrid(){
+ $('grid').innerHTML=GG.map((g,d)=>`<div class="grid"><div class="day">${g}</div><div class="slots">${
+  fasce(d).map(x=>{const m=M.find(y=>y.k===x.k);return `<div class="slot" style="--k:${m.c};background:${m.b}">${ICON[x.k]}${x.h}<br>${x.e}</div>`}).join('')||'<span class="note">Nessun dato</span>'}</div></div>`).join('');
+}
+function render(){
+ $('temp').textContent=fmt(num(st.temperatura));
+ const ob=num(st.obiettivo);
+ $('sub').textContent=st.modo?`${st.modo}${ob!=null?' · obiettivo '+fmt(ob)+' °C':''}`:'In attesa dei dati della stufa';
+ $('cMode').textContent=st.modo?(st.sostituita==='1'?st.modo+' (sostituita)':st.modo):'--';
+ const sMap={scalda:'Sta scaldando',pausa:'In pausa',sicura:'Modalità sicura',manuale:'App Mill'};
+ $('cState').textContent=sMap[st.stufa]||'--';$('cState').classList.toggle('heat',st.stufa==='scalda');
+ $('glow').setAttribute('opacity',st.stufa==='scalda'?'1':'0');
+ const h=num(st.umidita);$('cHum').hidden=h==null;$('cHum').textContent='Umidità '+Math.round(h)+'%';
+ $('follow').textContent=st.sostituita==='1'?'Sostituita':'Programma';
+ $('next').textContent=st.prossimo?'Prossimo cambio: '+st.prossimo:'';
+ $('bAuto').textContent=st.auto==='off'?'Spento · riaccendi':'Acceso · spegni';
+ if(!document.activeElement||document.activeElement.type!=='range')renderModes();
+ renderGrid();
+}
+function setConn(cls,txt){const c=$('conn');c.className='dot '+cls;c.lastElementChild.textContent=txt}
+function pub(t,v){if(!cli||!cli.connected){toast('Non collegato');return}cli.publish(base+'/'+t,String(v));}
+
+function connect(cfg){
+ if(cli){cli.end(true);cli=null}
+ if(!cfg.h||!cfg.u){setConn('','Da configurare');$('set').open=true;return}
+ if(typeof mqtt==='undefined'){setConn('off','Libreria non caricata');return}
+ base=(cfg.tb||'stufa/camera').replace(/\/+$/,'');
+ setConn('','Collegamento…');
+ cli=mqtt.connect('wss://'+cfg.h+':'+(cfg.po||'8084')+'/mqtt',{username:cfg.u,password:cfg.pw,clientId:'tel-'+Math.random().toString(16).slice(2,10),reconnectPeriod:5000,connectTimeout:10000,clean:true});
+ cli.on('connect',()=>{setConn('on','Collegato');cli.subscribe(base+'/#')});
+ cli.on('reconnect',()=>setConn('','Ricollegamento…'));
+ cli.on('offline',()=>setConn('off','Non collegato'));
+ cli.on('error',e=>{setConn('off',/auth|Not authorized/i.test(e.message)?'Utente o password errati':'Errore');});
+ cli.on('message',(t,b)=>{
+  const k=t.slice(base.length+1),v=b.toString();
+  if(k==='online'){if(v==='0')setConn('off','ESP32 non raggiungibile');else if(cli.connected)setConn('on','Collegato');return}
+  if(k==='risposta'){toast(v);return}
+  if(k==='programma'){try{st.programma=JSON.parse(v)}catch(e){}}
+  else if(!k.startsWith('set/')&&k!=='cmd'&&k!=='stato')st[k]=v;
+  render();
+ });
+}
+
+let cfg={};try{cfg=JSON.parse(localStorage.getItem('stufaMqtt')||'{}')}catch(e){}
+$('h').value=cfg.h||'';$('u').value=cfg.u||'';$('pw').value=cfg.pw||'';$('tb').value=cfg.tb||'stufa/camera';$('po').value=cfg.po||'8084';
+$('f').addEventListener('submit',e=>{e.preventDefault();
+ cfg={h:$('h').value.trim().replace(/^\w+:\/\//,'').replace(/[:/].*$/,''),u:$('u').value.trim(),po:$('po').value.trim()||'8084',pw:$('pw').value,tb:$('tb').value.trim()};
+ try{localStorage.setItem('stufaMqtt',JSON.stringify(cfg))}catch(e){}
+ $('set').open=false;connect(cfg)});
+
+$('modes').addEventListener('input',e=>{const r=e.target;if(r.type!=='range')return;const p=pct(+r.value),tr=r.parentElement;
+ tr.querySelector('.fill').style.width=`calc(${p*100}% - ${p*10}px + 20px)`;tr.querySelector('.knob').style.left=`calc(${p*100}% * .9 + 5% )`;
+ tr.parentElement.querySelector('.mh b').textContent=fmt(+r.value)});
+$('modes').addEventListener('change',e=>{const r=e.target;if(r.type!=='range')return;st[r.dataset.t]=(+r.value).toFixed(1);pub('set/'+r.dataset.t,(+r.value).toFixed(1));r.blur();toast('Salvato: '+fmt(+r.value)+' °C')});
+
+$('pick').innerHTML=M.map(m=>`<button data-m="${m.t}" style="background:${m.b}">${ICON[m.k]}${m.n}</button>`).join('')+
+ '<button data-m="programma" style="background:var(--bg);border:1.5px solid var(--line)">Torna al programma</button>';
+$('bSost').addEventListener('click',()=>$('dlg').showModal());
+$('close').addEventListener('click',()=>$('dlg').close());
+$('pick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;pub('set/modo',b.dataset.m);$('dlg').close()});
+$('bAuto').addEventListener('click',()=>pub('set/auto',st.auto==='off'?'on':'off'));
+$('tModes').addEventListener('click',()=>{$('vModes').hidden=false;$('vProg').hidden=true;$('tModes').classList.add('sel');$('tProg').classList.remove('sel')});
+$('tProg').addEventListener('click',()=>{$('vModes').hidden=true;$('vProg').hidden=false;$('tProg').classList.add('sel');$('tModes').classList.remove('sel')});
+
+render();connect(cfg);
+}
+</script>
+</body>
+</html>
