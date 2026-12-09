@@ -37,7 +37,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Figtree,system
 .chip{background:var(--card);border-radius:99px;padding:7px 14px;font-size:14px;font-weight:500;box-shadow:0 2px 8px #0001}
 .chip.heat{color:#c4601d}
 .sheet{background:var(--bg);border-radius:26px 26px 0 0;margin-top:-22px;position:relative;padding:22px 18px 0}
-.seg{display:grid;grid-template-columns:1fr 1fr;border:1.5px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
+.seg{display:grid;grid-template-columns:1fr 1fr 1fr;border:1.5px solid var(--line);border-radius:14px;overflow:hidden;margin-bottom:18px}
 .seg button{border:0;background:none;font:inherit;font-weight:500;padding:12px;color:var(--mute);min-height:44px}
 .seg button.sel{background:var(--olive);color:#fff;border-radius:12px}
 .row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line);margin-bottom:6px}
@@ -74,6 +74,24 @@ dialog::backdrop{background:#0006}
 .pick{display:grid;gap:8px;margin:14px 0}
 .pick button{display:flex;align-items:center;gap:12px;border:0;border-radius:14px;padding:14px;font:inherit;font-weight:500;min-height:52px;color:var(--ink);text-align:left}
 .pick svg{width:24px;height:24px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:14px 16px;margin-top:12px}
+.card h3{margin:0 0 6px;font-size:16px;font-weight:600}
+.card .r{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;min-height:44px}
+.card small{color:var(--mute);font-size:13px}
+.sw{position:relative;width:52px;height:30px;flex:none}.sw input{opacity:0;width:100%;height:100%;margin:0;position:absolute;cursor:pointer}
+.sw i{position:absolute;inset:0;border-radius:99px;background:var(--line);transition:background .2s;pointer-events:none}
+.sw i:after{content:"";position:absolute;left:3px;top:3px;width:24px;height:24px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0003;transition:left .2s}
+.sw input:checked+i{background:var(--olive)}.sw input:checked+i:after{left:25px}
+.sw input:focus-visible+i{outline:2px solid var(--olive);outline-offset:2px}
+input[type=date],input[type=number].sm,input[type=time]{font:inherit;font-size:16px;padding:9px 10px;border-radius:12px;border:1.5px solid var(--line);background:var(--card);color:var(--ink)}
+input[type=number].sm{width:6em}
+.slot{cursor:pointer;border:0;font:inherit;text-align:left}
+.slot.add{display:grid;place-items:center;color:var(--olive2);background:var(--bg);border:1.5px dashed var(--line);font-size:22px;width:52px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.fig{position:relative;height:220px;margin-top:8px}.fig svg{position:absolute;inset:0;width:100%;height:100%}
+.leg{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin-top:6px}.leg i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:var(--bg);border-radius:14px;padding:10px 12px}.kpi b{display:block;font-size:24px;font-weight:500}
+.chip.warn{color:#2f6f9e}
 [hidden]{display:none!important}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 </style>
@@ -100,18 +118,33 @@ dialog::backdrop{background:#0006}
  </header>
 
  <main class="sheet">
-  <div class="seg" role="tablist"><button class="sel" id="tModes" role="tab">Modalità</button><button id="tProg" role="tab">Programma</button></div>
+  <div class="seg" role="tablist"><button class="sel" id="tModes" role="tab">Modalità</button><button id="tProg" role="tab">Programma</button><button id="tStor" role="tab">Storico</button></div>
 
   <section id="vModes">
    <div class="row"><span class="p" id="follow">Programma</span><button class="btn" id="bSost">Sostituisci</button></div>
    <div id="modes"></div>
    <p class="note" id="next"></p>
+   <div class="card"><h3>Vacanza</h3>
+    <div class="r"><small id="vacTxt">Non attiva</small><span><input type="date" id="vacData" aria-label="Ultimo giorno di vacanza"> <button class="btn" id="bVac">Attiva</button></span></div>
+    <div class="r"><small>Antigelo durante la vacanza</small><span><input type="number" class="sm" id="antig" step="0.5" min="5" max="15" aria-label="Antigelo"> °C</span></div></div>
+   <div class="card"><div class="r"><div><h3>Avvio anticipato</h3><small id="antTxt">La stanza è già calda all'inizio della fascia</small></div><label class="sw"><input type="checkbox" id="swAnt" aria-label="Avvio anticipato"><i></i></label></div></div>
+   <div class="card"><div class="r"><div><h3>Finestra aperta</h3><small id="finTxt">Pausa di 20 minuti se la temperatura crolla</small></div><label class="sw"><input type="checkbox" id="swFin" aria-label="Rilevamento finestra aperta"><i></i></label></div></div>
+   <div class="card"><div class="r"><div><h3>Avviso freddo</h3><small>Messaggio Telegram se la camera scende sotto</small></div><span><input type="number" class="sm" id="allMin" step="0.5" min="5" max="25" aria-label="Soglia avviso"> °C</span></div></div>
    <div class="row" style="border:0;margin-top:14px"><span>Controllo automatico</span><button class="btn ghost" id="bAuto">--</button></div>
   </section>
 
   <section id="vProg" hidden>
    <div id="grid"></div>
-   <p class="note">Il programma si modifica dalla pagina dell'ESP32 in casa o con il bot Telegram.</p>
+   <p class="note">Tocca una fascia per cambiarla, il + per aggiungerne una.</p>
+   <div class="bar"><button class="btn" id="bSave" disabled>Salva programma</button><button class="btn ghost" id="bUndo" disabled>Annulla modifiche</button><button class="btn ghost" id="bCopy">Copia Lunedì su Mar–Ven</button></div>
+  </section>
+
+  <section id="vStor" hidden>
+   <div class="card"><h3>Ultime 24 ore</h3>
+    <div class="fig"><svg id="chart" role="img" aria-label="Grafico della temperatura nelle ultime 24 ore"></svg></div>
+    <div class="leg"><span><i style="background:var(--c)"></i>Stanza</span><span><i style="background:var(--olive2)"></i>Voluta</span><span><i style="background:#e8743b;opacity:.35;height:10px"></i>Stufa accesa</span></div></div>
+   <div class="card"><h3>Consumi</h3><div class="kpi"><div><small>Oggi</small><b id="kOggi">--</b><small id="eOggi"></small></div><div><small>Ieri</small><b id="kIeri">--</b><small id="eIeri"></small></div></div>
+    <div class="r" style="margin-top:8px"><small>Prezzo energia</small><span><input type="number" class="sm" id="prezzo" step="0.01" min="0" max="2" aria-label="Prezzo per kWh"> €/kWh</span></div></div>
   </section>
 
   <details class="settings" id="set">
@@ -130,6 +163,10 @@ dialog::backdrop{background:#0006}
 </div>
 
 <dialog id="dlg"><b style="font-size:18px">Sostituisci fino al prossimo cambio</b><div class="pick" id="pick"></div><button class="btn ghost" id="close" style="width:100%">Annulla</button></dialog>
+<dialog id="dlgS"><b style="font-size:18px" id="sTit">Fascia</b>
+ <label for="sOra">Inizio</label><input type="time" id="sOra" style="width:100%">
+ <div class="pick" id="sPick"></div>
+ <div class="bar"><button class="btn ghost" id="sDel">Elimina fascia</button><button class="btn ghost" id="sCan">Chiudi</button></div></dialog>
 <div class="toast" id="toast" role="status"></div>
 
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
@@ -149,8 +186,11 @@ const num=v=>{const n=parseFloat(v);return isNaN(n)?null:n};
 const fmt=n=>n==null?'--':n.toFixed(1).replace('.',',');
 const pct=v=>Math.max(0,Math.min(1,(v-5)/23));
 
-function fasce(day){
- const p=(st.programma||[])[day];if(!p)return [];
+let draft=null;
+function parse(p){return [...(p||'').matchAll(/(\d\d:\d\d)\s*([CSA])/g)].map(m=>({h:m[1],k:m[2]}))}
+function ser(a){return a.slice().sort((x,y)=>x.h<y.h?-1:1).map(x=>x.h+x.k).join(' ')}
+function fasce(day,useDraft){
+ const p=(useDraft&&draft?draft:(st.programma||[]))[day];if(!p)return [];
  const r=[...p.matchAll(/(\d\d:\d\d)\s*([CSA])/g)].map(m=>({h:m[1],k:m[2]}));
  return r.map((x,i)=>({...x,e:(r[i+1]||{h:'00:00'}).h}));
 }
@@ -169,21 +209,54 @@ function renderModes(){
   </div>`}).join('');
 }
 function renderGrid(){
+ if(!st.programma){$('grid').innerHTML='<p class="note">In attesa del programma dalla stufa…</p>';return}
  $('grid').innerHTML=GG.map((g,d)=>`<div class="grid"><div class="day">${g}</div><div class="slots">${
-  fasce(d).map(x=>{const m=M.find(y=>y.k===x.k);return `<div class="slot" style="--k:${m.c};background:${m.b}">${ICON[x.k]}${x.h}<br>${x.e}</div>`}).join('')||'<span class="note">Nessun dato</span>'}</div></div>`).join('');
+  fasce(d,true).map((x,i)=>{const m=M.find(y=>y.k===x.k);return `<button class="slot" data-d="${d}" data-i="${i}" style="--k:${m.c};background:${m.b}" aria-label="${g} ${m.n} dalle ${x.h}">${ICON[x.k]}${x.h}<br>${x.e}</button>`}).join('')}<button class="slot add" data-d="${d}" aria-label="Aggiungi fascia ${g}">+</button></div></div>`).join('');
+ const dirty=!!draft&&JSON.stringify(draft)!==JSON.stringify(st.programma);
+ $('bSave').disabled=!dirty;$('bUndo').disabled=!dirty;
 }
+function renderChart(){
+ const sv=$('chart');let h=null;try{h=JSON.parse(st.storia||'null')}catch(e){}
+ const W=sv.clientWidth||320,H=sv.clientHeight||220;
+ if(!h||!h.temp||!h.temp.length){sv.innerHTML=`<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="currentColor" opacity=".5" font-size="14">Lo storico si riempie ogni 10 minuti</text>`;return}
+ const n=h.temp.length,vals=[...h.temp,...h.obj].filter(v=>v!=null);
+ let lo=Math.floor(Math.min(...vals)-1),hi=Math.ceil(Math.max(...vals)+1);if(hi-lo<4){hi=lo+4}
+ const L=30,R=8,T=8,B=22,x=i=>L+(W-L-R)*i/Math.max(1,n-1),y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
+ const line=a=>{let d='',pen=false;a.forEach((v,i)=>{if(v==null){pen=false;return}d+=(pen?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1);pen=true});return d};
+ const bw=(W-L-R)/n;let g='';
+ (h.sc||[]).forEach((v,i)=>{if(v>0)g+=`<rect x="${(x(i)-bw/2).toFixed(1)}" y="${T}" width="${bw.toFixed(1)}" height="${H-T-B}" fill="#e8743b" opacity="${(0.08+0.3*v).toFixed(2)}"/>`});
+ let ax='';const step=hi-lo>8?2:1;for(let v=lo;v<=hi;v+=step)ax+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".08"/><text x="${L-6}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="currentColor" opacity=".55">${v}°</text>`;
+ const t0=h.t0*1000,ps=(h.passo||600)*1000;
+ for(let i=0;i<n;i++){const d=new Date(t0+i*ps);if(d.getMinutes()<10&&d.getHours()%(W<420?6:3)===0)ax+=`<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="11" fill="currentColor" opacity=".55">${String(d.getHours()).padStart(2,'0')}:00</text>`}
+ sv.innerHTML=ax+g+`<path d="${line(h.obj)}" fill="none" stroke="var(--olive2)" stroke-width="2" stroke-dasharray="5 4"/><path d="${line(h.temp)}" fill="none" stroke="var(--c)" stroke-width="2.5" stroke-linejoin="round"/>`;
+}
+const chartRO=new ResizeObserver(()=>{if(!$('vStor').hidden)renderChart()});chartRO.observe($('chart'));
 function render(){
  $('temp').textContent=fmt(num(st.temperatura));
  const ob=num(st.obiettivo);
  $('sub').textContent=st.modo?`${st.modo}${ob!=null?' · obiettivo '+fmt(ob)+' °C':''}`:'In attesa dei dati della stufa';
- $('cMode').textContent=st.modo?(st.sostituita==='1'?st.modo+' (sostituita)':st.modo):'--';
- const sMap={scalda:'Sta scaldando',pausa:'In pausa',sicura:'Modalità sicura',manuale:'App Mill'};
- $('cState').textContent=sMap[st.stufa]||'--';$('cState').classList.toggle('heat',st.stufa==='scalda');
+ $('cMode').textContent=(st.vacanza&&st.vacanza!=='off')?'Vacanza':st.modo?(st.sostituita==='1'?st.modo+' (sostituita)':st.modo):'--';
+ const sMap={scalda:'Sta scaldando',pausa:'In pausa',sicura:'Modalità sicura',manuale:'App Mill',finestra:'Finestra aperta'};
+ $('cState').textContent=sMap[st.stufa]||'--';$('cState').classList.toggle('heat',st.stufa==='scalda');$('cState').classList.toggle('warn',st.stufa==='finestra'||st.finestra==='1');
  $('glow').setAttribute('opacity',st.stufa==='scalda'?'1':'0');
  const h=num(st.umidita);$('cHum').hidden=h==null;$('cHum').textContent='Umidità '+Math.round(h)+'%';
  $('follow').textContent=st.sostituita==='1'?'Sostituita':'Programma';
  $('next').textContent=st.prossimo?'Prossimo cambio: '+st.prossimo:'';
  $('bAuto').textContent=st.auto==='off'?'Spento · riaccendi':'Acceso · spegni';
+ const vac=st.vacanza&&st.vacanza!=='off';
+ $('vacTxt').textContent=vac?'Attiva fino al '+st.vacanza.split('-').reverse().join('/'):'Non attiva';
+ $('bVac').textContent=vac?'Disattiva':'Attiva';
+ const ae=document.activeElement;
+ if(ae!==$('antig')&&st.antigelo)$('antig').value=st.antigelo;
+ if(ae!==$('allMin')&&st.allarme_min)$('allMin').value=st.allarme_min;
+ if(ae!==$('prezzo')){let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}if(c.prezzo!=null)$('prezzo').value=c.prezzo}
+ $('swAnt').checked=st.anticipo!=='off';$('swFin').checked=st.finestra_on!=='off';
+ $('antTxt').textContent=st.velocita?`La stanza si scalda di circa ${fmt(num(st.velocita))} °C all'ora`:'La stanza è già calda all\'inizio della fascia';
+ $('finTxt').textContent=st.finestra==='1'?'Finestra aperta rilevata: stufa in pausa':'Pausa di 20 minuti se la temperatura crolla';
+ let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}
+ const kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €';
+ $('kOggi').textContent=kw(c.oggi_kwh);$('eOggi').textContent=eu(c.oggi_eur);$('kIeri').textContent=kw(c.ieri_kwh);$('eIeri').textContent=eu(c.ieri_eur);
+ if(!$('vStor').hidden)renderChart();
  if(!document.activeElement||document.activeElement.type!=='range')renderModes();
  renderGrid();
 }
@@ -205,7 +278,7 @@ function connect(cfg){
   const k=t.slice(base.length+1),v=b.toString();
   if(k==='online'){if(v==='0')setConn('off','ESP32 non raggiungibile');else if(cli.connected)setConn('on','Collegato');return}
   if(k==='risposta'){toast(v);return}
-  if(k==='programma'){try{st.programma=JSON.parse(v)}catch(e){}}
+  if(k==='programma'){try{st.programma=JSON.parse(v);if(draft&&JSON.stringify(draft)===JSON.stringify(st.programma))draft=null}catch(e){}}
   else if(!k.startsWith('set/')&&k!=='cmd'&&k!=='stato')st[k]=v;
   render();
  });
@@ -229,9 +302,38 @@ $('bSost').addEventListener('click',()=>$('dlg').showModal());
 $('close').addEventListener('click',()=>$('dlg').close());
 $('pick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;pub('set/modo',b.dataset.m);$('dlg').close()});
 $('bAuto').addEventListener('click',()=>pub('set/auto',st.auto==='off'?'on':'off'));
-$('tModes').addEventListener('click',()=>{$('vModes').hidden=false;$('vProg').hidden=true;$('tModes').classList.add('sel');$('tProg').classList.remove('sel')});
-$('tProg').addEventListener('click',()=>{$('vModes').hidden=true;$('vProg').hidden=false;$('tProg').classList.add('sel');$('tModes').classList.remove('sel')});
+const TABS=[['tModes','vModes'],['tProg','vProg'],['tStor','vStor']];
+TABS.forEach(([t,v])=>$(t).addEventListener('click',()=>{TABS.forEach(([t2,v2])=>{$(v2).hidden=v2!==v;$(t2).classList.toggle('sel',t2===t)});if(v==='vStor')renderChart()}));
+// programma: modifica
+let edit=null;
+function ensureDraft(){if(!draft)draft=(st.programma||[]).slice()}
+$('sPick').innerHTML=M.map(m=>`<button data-k="${m.k}" style="background:${m.b}">${ICON[m.k]}${m.n}</button>`).join('');
+$('grid').addEventListener('click',e=>{const b=e.target.closest('.slot');if(!b)return;ensureDraft();const d=+b.dataset.d;
+ if(b.classList.contains('add')){const a=parse(draft[d]);const last=a.length?a[a.length-1].h:'07:00';let [hh,mm]=last.split(':').map(Number);hh=Math.min(23,hh+1);
+  a.push({h:String(hh).padStart(2,'0')+':'+String(mm).padStart(2,'0'),k:'C'});draft[d]=ser(a);edit={d,i:a.length-1};}
+ else edit={d,i:+b.dataset.i};
+ const a=parse(draft[d]).sort((x,y)=>x.h<y.h?-1:1),x=a[edit.i];
+ $('sTit').textContent=GG[d]+' · fascia';$('sOra').value=x.h;$('sDel').hidden=a.length<2;
+ [...$('sPick').children].forEach(c=>c.style.outline=c.dataset.k===x.k?'2px solid var(--olive)':'');
+ renderGrid();$('dlgS').showModal()});
+function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a);draft[edit.d]=ser(a);renderGrid()}
+$('sOra').addEventListener('change',()=>{const v=$('sOra').value;if(!/^\d\d:\d\d$/.test(v))return;updSlot(a=>{a[edit.i].h=v});$('dlgS').close()});
+$('sPick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const v=$('sOra').value;updSlot(a=>{a[edit.i].k=b.dataset.k;if(/^\d\d:\d\d$/.test(v))a[edit.i].h=v});$('dlgS').close()});
+$('sDel').addEventListener('click',()=>{updSlot(a=>a.splice(edit.i,1));$('dlgS').close()});
+$('sCan').addEventListener('click',()=>$('dlgS').close());
+$('bCopy').addEventListener('click',()=>{ensureDraft();for(let d=1;d<5;d++)draft[d]=draft[0];renderGrid();toast('Copiato, ora premi Salva')});
+$('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
+$('bSave').addEventListener('click',()=>{if(!draft)return;pub('set/programma',JSON.stringify(draft.map(p=>ser(parse(p)))));toast('Programma inviato')});
+// impostazioni
+$('bVac').addEventListener('click',()=>{const on=st.vacanza&&st.vacanza!=='off';if(on){pub('set/vacanza','off');return}
+ const v=$('vacData').value;if(!v){toast('Scegli prima l\'ultimo giorno di vacanza');$('vacData').focus();return}pub('set/vacanza',v)});
+$('antig').addEventListener('change',()=>{const v=+$('antig').value;if(v>=5&&v<=15)pub('set/antigelo',v.toFixed(1))});
+$('allMin').addEventListener('change',()=>{const v=+$('allMin').value;if(v>=5&&v<=25)pub('set/allarme_min',v.toFixed(1))});
+$('prezzo').addEventListener('change',()=>{const v=+$('prezzo').value;if(v>=0&&v<=2)pub('set/prezzo',v.toFixed(2))});
+$('swAnt').addEventListener('change',()=>pub('set/anticipo',$('swAnt').checked?'on':'off'));
+$('swFin').addEventListener('change',()=>pub('set/finestra_on',$('swFin').checked?'on':'off'));
 
+{const t=new Date();$('vacData').min=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0')}
 render();connect(cfg);
 }
 </script>
