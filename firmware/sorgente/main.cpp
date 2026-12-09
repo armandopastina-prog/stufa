@@ -35,7 +35,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.09-r2"
+#define FW_VERSION "2026.12.09-r3"
 
 WebServer server(80);
 Preferences prefs;
@@ -232,6 +232,10 @@ bool esitoOk = true;           // esito dell'ultimo comando di impostazione
 bool fuoriCasa = false;        // presenza "fuori": Assente finche' non arriva "casa" (salvato in memoria)
 bool presenzaOn = true;        // se off il comando presenza viene salvato ma ignorato nella regolazione
 bool fuoriAttivo() { return fuoriCasa && presenzaOn; }
+String ntfyStato = "in attesa";   // esito dell'ultimo controllo del canale presenza del telefono
+WiFiClientSecure ntfyClient;      // connessione a ntfy.sh tenuta aperta (handshake lento)
+HTTPClient ntfyHttp;
+void ntfyChiudi() { ntfyHttp.end(); ntfyClient.stop(); }
 bool comandoDaMqtt = false;    // il comando in esecuzione arriva da MQTT (es. automazione del telefono)
 
 // Data di oggi "AAAA-MM-GG", "" se l'ora non e' sincronizzata
@@ -758,6 +762,7 @@ const char *TG_AIUTO =
   "Allarme 15 - avviso se la stanza scende sotto questa temperatura\n"
   "Fuori / Casa - Assente finché non torni, poi di nuovo il programma\n"
   "Presenza on / Presenza off - attiva o spegne la presenza automatica\n"
+  "Presenza link - link per l'automazione dell'iPhone (presenza link nuovo per cambiarli)\n"
   "Resoconto - resoconto della settimana in corso\n"
   "Diagnostica - stato tecnico dell'ESP32\n"
   "Riavvia - riavvia l'ESP32\n"
@@ -770,6 +775,7 @@ String testoResoconto();
 String cmdAggiorna();
 String cmdVersione();
 String cmdRiavvia();
+String testoPresenzaLink(bool nuovo);
 
 // ---- impostazioni (comuni a Telegram, MQTT e pagina web). esitoOk = false se il valore non e' valido.
 String esito(bool ok, const String &testo) { esitoOk = ok; return testo; }
@@ -936,6 +942,7 @@ String eseguiComando(String testo) {
     return cmdPresenza(parola);
   } else if (parola == "presenza") {
     if (valore == "on" || valore == "off") return cmdPresenzaOn(valore);
+    if (valore.startsWith("link")) return "I link della presenza si chiedono solo su Telegram: scrivi presenza link.";
     return String("Presenza: ") + (fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta") + ".";
   } else if (parola == "diagnostica") {
     return testoDiagnostica();
@@ -959,6 +966,9 @@ void tgComando(const String &chat, const String &nome, const String &testo) {
     return;
   }
   if (chat != tgOwner) { tgInvia(chat, "Non autorizzato", false); return; }
+  // i link della presenza contengono il canale segreto: solo su Telegram, mai su MQTT
+  String n = normalizzaComando(testo);
+  if (n == "presenza link" || n == "presenza link nuovo") { tgInvia(chat, testoPresenzaLink(n.endsWith("nuovo"))); return; }
   tgInvia(chat, eseguiComando(testo));
 }
 
@@ -1712,6 +1722,7 @@ void diagJson(JsonDocument &d) {
   d["mill_ok"] = millOk();
   d["dirigera_ok"] = dirigeraOk();
   d["presenza"] = fuoriCasa ? "fuori" : "casa";
+  d["presenza_link"] = ntfyStato;
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
@@ -1817,6 +1828,15 @@ void riavvioLoop() {
 // Solo su comando ("aggiorna"). Il controllo della versione disponibile avviene all'avvio e una volta al giorno.
 const char *AGG_JSON_URL = "https://armandopastina-prog.github.io/stufa/firmware/version.json";
 const char *CA_AGGIORNA = PEM_ISRG_X1 PEM_ROOT_YR PEM_DIGICERT_G2 PEM_DIGICERT_GLOBAL PEM_USERTRUST_RSA;
+
+// true se la versione a e' piu' nuova di b. Formato "AAAA.MM.GG-rN": prima la data, poi il numero dopo "-r".
+bool versionePiuNuova(const String &a, const String &b) {
+  int ia = a.indexOf("-r"), ib = b.indexOf("-r");
+  String da = ia >= 0 ? a.substring(0, ia) : a, db = ib >= 0 ? b.substring(0, ib) : b;
+  if (da != db) return da > db;
+  long ra = ia >= 0 ? a.substring(ia + 2).toInt() : 0, rb = ib >= 0 ? b.substring(ib + 2).toInt() : 0;
+  return ra > rb;
+}
 String verDisponibile, aggUrl, aggMd5, aggStato = "ok";
 size_t aggSize = 0;
 bool aggDaFare = false, aggControllato = false;
@@ -1824,9 +1844,17 @@ unsigned long aggUltimoControllo = 0;
 
 String httpErrore(int rc) { return "HTTP " + String(rc) + (rc < 0 ? " " + HTTPClient::errorToString(rc) : String()); }
 
-// Legge version.json. Ritorna "" se ok, altrimenti il testo dell'errore.
+String aggLeggiVersioneUnaVolta();
+// Legge version.json. Ritorna "" se ok, altrimenti il testo dell'errore. Un secondo tentativo se il primo fallisce
+// (a volte la verifica TLS fallisce subito dopo un'altra connessione).
 String aggLeggiVersione() {
-  dgClient.stop();   // libera memoria per il TLS (l'hub si ricollega da solo)
+  String e = aggLeggiVersioneUnaVolta();
+  if (e.length()) { Serial.printf("[AGG] primo tentativo: %s\n", e.c_str()); delay(1000); e = aggLeggiVersioneUnaVolta(); }
+  return e;
+}
+
+String aggLeggiVersioneUnaVolta() {
+  dgClient.stop(); ntfyChiudi();   // libera memoria per il TLS (si ricollegano da soli)
   WiFiClientSecure c;
   c.setCACert(CA_AGGIORNA);
   c.setHandshakeTimeout(10);
@@ -1835,7 +1863,12 @@ String aggLeggiVersione() {
   http.setTimeout(10000);
   if (!http.begin(c, AGG_JSON_URL)) return "indirizzo di version.json non valido";
   int rc = http.GET();
-  if (rc != 200) { http.end(); return "version.json " + httpErrore(rc); }
+  if (rc != 200) {
+    char tls[80] = "";
+    c.lastError(tls, sizeof(tls));
+    http.end();
+    return "version.json " + httpErrore(rc) + (tls[0] ? String(" TLS: ") + tls : String());
+  }
   JsonDocument d;
   DeserializationError e = deserializeJson(d, http.getString());
   http.end();
@@ -1856,7 +1889,7 @@ void aggControlla() {
   if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
   mqAggPubblica = true;
   Serial.printf("[AGG] controllo: %s, disponibile %s\n", err.isEmpty() ? "ok" : err.c_str(), verDisponibile.c_str());
-  if (err.isEmpty() && verDisponibile != FW_VERSION && tgOwner.length() &&
+  if (err.isEmpty() && versionePiuNuova(verDisponibile, FW_VERSION) && tgOwner.length() &&
       (prefs.isKey("aggAvv") ? prefs.getString("aggAvv", "") : String()) != verDisponibile) {
     if (tgInvia(tgOwner, "Nuova versione " + verDisponibile + " disponibile (installata " FW_VERSION "): scrivi aggiorna per installarla."))
       prefs.putString("aggAvv", verDisponibile);
@@ -1875,7 +1908,8 @@ String cmdVersione() {
   if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
   mqAggPubblica = true;
   return "Versione installata: " FW_VERSION "\nDisponibile: " +
-         (err.isEmpty() ? verDisponibile + (verDisponibile == FW_VERSION ? " (già aggiornato)" : " (scrivi aggiorna per installarla)")
+         (err.isEmpty() ? verDisponibile + (versionePiuNuova(verDisponibile, FW_VERSION) ? " (scrivi aggiorna per installarla)"
+                                            : verDisponibile == FW_VERSION ? " (già aggiornato)" : " (più vecchia: già aggiornato)")
                         : "controllo non riuscito (" + err + ")");
 }
 
@@ -1885,7 +1919,11 @@ String cmdAggiorna() {
   String err = aggLeggiVersione();
   aggControllato = true; aggUltimoControllo = millis();
   if (err.length()) { aggStato = "errore: " + err; mqAggPubblica = true; return "Controllo aggiornamento non riuscito: " + err; }
-  if (verDisponibile == FW_VERSION) { aggStato = "ok"; mqAggPubblica = true; return "Già aggiornato (versione " FW_VERSION ")."; }
+  // mai installare una versione uguale o piu' vecchia
+  if (!versionePiuNuova(verDisponibile, FW_VERSION)) {
+    aggStato = "ok"; mqAggPubblica = true;
+    return "Già aggiornato (installata " FW_VERSION ", pubblicata " + verDisponibile + ").";
+  }
   aggDaFare = true;
   aggStato = "in_corso";
   mqAggPubblica = true;
@@ -1894,7 +1932,7 @@ String cmdAggiorna() {
 
 // Scarica il .bin e lo scrive nella partizione OTA libera. Ritorna "" se ok.
 String aggScarica() {
-  tgReset(); dgClient.stop();   // libera memoria: chiude le altre connessioni TLS tranne l'MQTT
+  tgReset(); dgClient.stop(); ntfyChiudi();   // libera memoria: chiude le altre connessioni TLS tranne l'MQTT
   WiFiClientSecure c;
   c.setCACert(CA_AGGIORNA);
   c.setHandshakeTimeout(10);
@@ -1966,6 +2004,102 @@ void mqPubblicaAgg() {
   d["stato"] = aggStato;
   String s; serializeJson(d, s);
   mqtt.publish(mqTopic("aggiornamento").c_str(), s.c_str(), true);
+}
+
+// ---------------------------------------------------------------- PRESENZA DAL TELEFONO VIA ntfy.sh
+// Il telefono apre https://ntfy.sh/<canale>/publish?message=fuori (o casa). L'ESP32 interroga il canale ogni 30 s.
+// Il nome del canale e' segreto: sta solo nella memoria dell'ESP32, si legge con "presenza link" su Telegram.
+String ntfyCanale, ntfyUltimoId;
+unsigned long ntfyUltimoPoll = 0;
+bool ntfyPrimo = true;          // primo controllo dopo l'avvio: guarda gli ultimi 5 minuti
+unsigned long ntfyMs = 0, ntfyHandshakeMs = 0;
+const char *CA_NTFY = PEM_ISRG_X2 PEM_ROOT_YE PEM_ISRG_X1 PEM_ROOT_YR;
+
+String ntfyNuovoNome() {
+  const char *az = "abcdefghijklmnopqrstuvwxyz0123456789";
+  String s = "stufa-";
+  for (int i = 0; i < 24; i++) s += az[esp_random() % 36];
+  return s;
+}
+
+void ntfySetup() {
+  ntfyCanale = prefs.isKey("ntfyCh") ? prefs.getString("ntfyCh", "") : "";
+  if (ntfyCanale.length() < 20) { ntfyCanale = ntfyNuovoNome(); prefs.putString("ntfyCh", ntfyCanale); }
+  ntfyUltimoId = prefs.isKey("ntfyId") ? prefs.getString("ntfyId", "") : "";
+}
+
+String testoPresenzaLink(bool nuovo) {
+  if (nuovo) {
+    ntfyCanale = ntfyNuovoNome(); prefs.putString("ntfyCh", ntfyCanale);
+    ntfyUltimoId = ""; prefs.remove("ntfyId"); ntfyPrimo = true;
+  }
+  String base = "https://ntfy.sh/" + ntfyCanale + "/publish?message=";
+  return String(nuovo ? "Nuovi link creati: quelli vecchi non funzionano più.\n\n" : "") +
+         "Link per l'iPhone (azione \"Ottieni contenuti dell'URL\"):\n\nQuando esci:\n" + base + "fuori\n\nQuando torni:\n" + base + "casa\n\n"
+         "Tienili riservati: chi li conosce può cambiare la presenza. Per cambiarli scrivi: presenza link nuovo";
+}
+
+void ntfyPoll() {
+  // ogni 60 s, connessione aperta e chiusa ogni volta: una connessione TLS fissa toglierebbe ~45 KB di memoria
+  // al DIRIGERA e agli aggiornamenti. L'handshake (certificati ECDSA P-384) dura circa 6 s.
+  if (millis() < 30000UL || (ntfyUltimoPoll && millis() - ntfyUltimoPoll < 60000UL)) return;
+  struct tm t;
+  if (!oraLocale(t)) return;   // serve l'ora esatta per il certificato
+  ntfyUltimoPoll = millis();
+  String since = ntfyPrimo || ntfyUltimoId.isEmpty() ? String("5m") : ntfyUltimoId;
+  WiFiClientSecure &c = ntfyClient;
+  HTTPClient &http = ntfyHttp;
+  static bool caImpostata = false;
+  if (!caImpostata) { c.setCACert(CA_NTFY); c.setHandshakeTimeout(15); caImpostata = true; }
+  http.setReuse(false);
+  http.setConnectTimeout(5000);
+  http.setTimeout(5000);
+  unsigned long t0 = millis();
+  bool giaAperta = c.connected();
+  if (!http.begin(c, "https://ntfy.sh/" + ntfyCanale + "/json?poll=1&since=" + since)) return;
+  int rc = http.GET();
+  ntfyMs = millis() - t0;
+  if (!giaAperta) ntfyHandshakeMs = ntfyMs;
+  if (rc != 200) {
+    char tls[80] = "";
+    c.lastError(tls, sizeof(tls));
+    ntfyStato = "errore " + httpErrore(rc) + (tls[0] ? String(" TLS: ") + tls : String()) + " (" + String(ntfyMs) + " ms)";
+    if (rc > 0) http.getString();
+    http.end();
+    c.stop();
+    static unsigned long ultimoLog = 0;
+    if (millis() - ultimoLog > 600000UL) { ultimoLog = millis(); Serial.printf("[NTFY] errore %s\n", httpErrore(rc).c_str()); }
+    return;
+  }
+  String corpo = http.getString();
+  ntfyChiudi();
+  ntfyPrimo = false;
+  ntfyStato = "ok (" + String(ntfyMs) + " ms)";
+  // una riga JSON per messaggio, in ordine: conta solo l'ultimo
+  String ultimoTesto, ultimoId;
+  int i = 0;
+  while (i < (int)corpo.length()) {
+    int fine = corpo.indexOf('\n', i);
+    if (fine < 0) fine = corpo.length();
+    String riga = corpo.substring(i, fine);
+    i = fine + 1;
+    if (riga.length() < 5) continue;
+    JsonDocument d;
+    if (deserializeJson(d, riga)) continue;
+    if (String(d["event"] | "") != "message") continue;
+    ultimoId = d["id"] | "";
+    ultimoTesto = d["message"] | "";
+  }
+  if (ultimoId.isEmpty() || ultimoId == ntfyUltimoId) return;
+  ntfyUltimoId = ultimoId;
+  prefs.putString("ntfyId", ultimoId);
+  ultimoTesto.trim(); ultimoTesto.toLowerCase();
+  if (ultimoTesto != "fuori" && ultimoTesto != "casa") { Serial.println("[NTFY] messaggio ignorato"); return; }
+  Serial.printf("[NTFY] presenza: %s\n", ultimoTesto.c_str());
+  comandoDaMqtt = true;           // dal telefono: avvisa su Telegram se cambia
+  cmdPresenza(ultimoTesto);
+  comandoDaMqtt = false;
+  mqForzaPubblica = true;
 }
 
 void mqDiagSeServe() {
@@ -2130,7 +2264,9 @@ void paginaHome() {
          (presenzaOn ? "" : " <small>(presenza automatica spenta: ignorata)</small>") + "</p><div class='r'>" +
          (fuoriCasa ? "<button name='p' value='casa'>Sono a casa</button>" : "<button name='p' value='fuori'>Esco</button>") +
          "<button class='sec' name='on' value='" + (presenzaOn ? "off" : "on") + "'>" +
-         (presenzaOn ? "Spegni presenza automatica" : "Attiva presenza automatica") + "</button></div></form>";
+         (presenzaOn ? "Spegni presenza automatica" : "Attiva presenza automatica") + "</button></div>"
+         "<small style='display:block;margin-top:10px;word-break:break-all'>Link per l'iPhone (solo rete di casa):<br>"
+         "https://ntfy.sh/" + ntfyCanale + "/publish?message=fuori<br>https://ntfy.sh/" + ntfyCanale + "/publish?message=casa</small></form>";
     svuota(false);
 
     // vacanza
@@ -2345,7 +2481,7 @@ void otaSetup() {
     salvaTutto();
     // libera memoria: chiude le connessioni TLS
     if (mqtt.connected()) mqtt.disconnect();
-    mqClient.stop(); tgReset(); dgClient.stop();
+    mqClient.stop(); tgReset(); dgClient.stop(); ntfyChiudi();
   });
   ArduinoOTA.onEnd([]() { Serial.println("[OTA] completato, riavvio"); });
   ArduinoOTA.onError([](ota_error_t e) {
@@ -2381,6 +2517,7 @@ void setup() {
   finestraOn = prefs.getBool("finOn", true);
   prezzo = prefs.getFloat("prezzo", 0.33);
   allarmeMin = prefs.getFloat("allMin", 15.0);
+  ntfySetup();
   fuoriCasa = prefs.getBool("fuori", false);
   presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
@@ -2443,6 +2580,7 @@ void loop() {
     }
   }
   mqLoop();
+  if (!riavvioAlle && !aggDaFare) ntfyPoll();
   aggLoop();
   if (!riavvioAlle && !aggDaFare) aggControllaLoop();
 }
