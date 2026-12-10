@@ -1,5 +1,5 @@
 // Service worker: l'app si apre anche senza rete; i dati arrivano sempre via MQTT.
-const C='stufa-v5';
+const C='stufa-v6';
 const FILES=['./','./index.html','./manifest.webmanifest','./icon-192.png','./icon-512.png','./apple-touch-icon.png','https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js'];
 self.addEventListener('install',e=>{e.waitUntil(caches.open(C).then(c=>c.addAll(FILES)).then(()=>self.skipWaiting()))});
 self.addEventListener('activate',e=>{e.waitUntil(caches.keys().then(k=>Promise.all(k.filter(x=>x!==C).map(x=>caches.delete(x)))).then(()=>self.clients.claim()))});
