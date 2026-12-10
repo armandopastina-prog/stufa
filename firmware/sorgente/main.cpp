@@ -35,7 +35,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.10-r5"
+#define FW_VERSION "2026.12.10-r6"
 
 WebServer server(80);
 Preferences prefs;
@@ -1959,16 +1959,38 @@ unsigned long aggUltimoControllo = 0;
 String httpErrore(int rc) { return "HTTP " + String(rc) + (rc < 0 ? " " + HTTPClient::errorToString(rc) : String()); }
 
 String aggLeggiVersioneUnaVolta();
-// Legge version.json. Ritorna "" se ok, altrimenti il testo dell'errore. Un secondo tentativo se il primo fallisce
-// (a volte la verifica TLS fallisce subito dopo un'altra connessione).
+const char *AGG_MEMORIA = "memoria";   // controllo rimandato: memoria insufficiente (non e' un errore)
+const unsigned long AGG_BLOCCO_MIN = 40000;   // blocco libero minimo per una connessione TLS verificata
+int aggFalliti = 0;                    // controlli falliti di fila con memoria sufficiente
+unsigned long aggRiprovaAlle = 0;      // se != 0: millis() del prossimo tentativo
+
+// Legge version.json. Ritorna "" se ok, AGG_MEMORIA se rimandato, altrimenti il testo dell'errore.
+// Un secondo tentativo se il primo fallisce (a volte la verifica TLS fallisce subito dopo un'altra connessione).
 String aggLeggiVersione() {
   String e = aggLeggiVersioneUnaVolta();
-  if (e.length()) { Serial.printf("[AGG] primo tentativo: %s\n", e.c_str()); delay(1000); e = aggLeggiVersioneUnaVolta(); }
+  if (e.length() && e != AGG_MEMORIA) { Serial.printf("[AGG] primo tentativo: %s\n", e.c_str()); delay(1000); e = aggLeggiVersioneUnaVolta(); }
   return e;
 }
 
+// Aggiorna lo stato in base all'esito: "errore" solo dopo 3 fallimenti di fila con memoria sufficiente.
+// Se non riuscito riprova tra 5 minuti.
+void aggRegistraEsito(const String &err) {
+  aggControllato = true; aggUltimoControllo = millis();
+  if (err.isEmpty()) { aggFalliti = 0; aggRiprovaAlle = 0; if (aggStato != "in_corso") aggStato = "ok"; }
+  else {
+    aggRiprovaAlle = millis() + 5 * 60000UL; if (!aggRiprovaAlle) aggRiprovaAlle = 1;
+    if (err != AGG_MEMORIA && ++aggFalliti >= 3 && aggStato != "in_corso") aggStato = "errore: controllo non riuscito, riprovo più tardi";
+  }
+  mqAggPubblica = true;
+}
+
 String aggLeggiVersioneUnaVolta() {
-  dgClient.stop(); ntfyChiudi();   // libera memoria per il TLS (si ricollegano da soli)
+  // libera memoria per il TLS verso GitHub: chiude Telegram, hub e ntfy (si ricollegano da soli). Resta solo l'MQTT.
+  tgReset(); dgClient.stop(); ntfyChiudi();
+  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) {
+    Serial.printf("[AGG] rimandato: blocco libero %u\n", (unsigned)ESP.getMaxAllocHeap());
+    return AGG_MEMORIA;
+  }
   WiFiClientSecure c;
   c.setCACert(CA_AGGIORNA);
   c.setHandshakeTimeout(10);
@@ -1997,11 +2019,8 @@ String aggLeggiVersioneUnaVolta() {
 
 // Controllo periodico (solo lettura): avvisa una volta su Telegram se c'e' una versione nuova.
 void aggControlla() {
-  aggControllato = true;
-  aggUltimoControllo = millis();
   String err = aggLeggiVersione();
-  if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
-  mqAggPubblica = true;
+  aggRegistraEsito(err);
   Serial.printf("[AGG] controllo: %s, disponibile %s\n", err.isEmpty() ? "ok" : err.c_str(), verDisponibile.c_str());
   if (err.isEmpty() && versionePiuNuova(verDisponibile, FW_VERSION) && tgOwner.length() &&
       (prefs.isKey("aggAvv") ? prefs.getString("aggAvv", "") : String()) != verDisponibile) {
@@ -2013,26 +2032,28 @@ void aggControlla() {
 void aggControllaLoop() {
   struct tm t;
   if (millis() < 60000UL || !oraLocale(t)) return;   // serve l'ora esatta per verificare il certificato
-  if (!aggControllato || millis() - aggUltimoControllo > 24UL * 3600000UL) aggControlla();
+  if (!aggControllato || (aggRiprovaAlle && (long)(millis() - aggRiprovaAlle) >= 0) ||
+      (!aggRiprovaAlle && millis() - aggUltimoControllo > 24UL * 3600000UL))
+    aggControlla();
 }
 
 String cmdVersione() {
   String err = aggLeggiVersione();
-  aggControllato = true; aggUltimoControllo = millis();
-  if (aggStato != "in_corso") aggStato = err.isEmpty() ? "ok" : "errore: " + err;
-  mqAggPubblica = true;
+  aggRegistraEsito(err);
   return "Versione installata: " FW_VERSION "\nDisponibile: " +
          (err.isEmpty() ? verDisponibile + (versionePiuNuova(verDisponibile, FW_VERSION) ? " (scrivi aggiorna per installarla)"
                                             : verDisponibile == FW_VERSION ? " (già aggiornato)" : " (più vecchia: già aggiornato)")
-                        : "controllo non riuscito (" + err + ")");
+          : err == AGG_MEMORIA ? String("controllo rimandato (memoria occupata), riprovo tra qualche minuto")
+                               : "controllo non riuscito, riprovo più tardi (" + err + ")");
 }
 
 String cmdAggiorna() {
   if (millis() < 60000UL) return "ESP32 appena avviato: riprova tra un minuto.";
   if (aggDaFare || aggStato == "in_corso") return "Aggiornamento già in corso.";
   String err = aggLeggiVersione();
-  aggControllato = true; aggUltimoControllo = millis();
-  if (err.length()) { aggStato = "errore: " + err; mqAggPubblica = true; return "Controllo aggiornamento non riuscito: " + err; }
+  aggRegistraEsito(err);
+  if (err == AGG_MEMORIA) return "Memoria occupata in questo momento: riprova aggiorna tra qualche minuto.";
+  if (err.length()) return "Controllo aggiornamento non riuscito, riprova più tardi (" + err + ").";
   // mai installare una versione uguale o piu' vecchia
   if (!versionePiuNuova(verDisponibile, FW_VERSION)) {
     aggStato = "ok"; mqAggPubblica = true;
