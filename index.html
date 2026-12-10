@@ -382,7 +382,7 @@ const mi=h=>{const [x,y]=h.split(':').map(Number);return x*60+y};
 let sIni=0,sFin=0,sKind='C';
 const RH=38,P2=n=>String(n).padStart(2,'0');
 function mkWheel(id,vals){const el=$(id);el._v=vals;el.innerHTML='<div class="pad"></div>'+vals.map(v=>`<div>${P2(v)}</div>`).join('')+'<div class="pad"></div>';return el}
-const W={Ih:mkWheel('wIh',[...Array(24).keys()]),Im:mkWheel('wIm',[...Array(12).keys()].map(i=>i*5)),Fh:mkWheel('wFh',[...Array(25).keys()]),Fm:mkWheel('wFm',[...Array(12).keys()].map(i=>i*5))};
+const W={Ih:mkWheel('wIh',[...Array(24).keys()]),Im:mkWheel('wIm',[...Array(60).keys()]),Fh:mkWheel('wFh',[...Array(25).keys()]),Fm:mkWheel('wFm',[...Array(60).keys()])};
 const wGet=el=>el._v[Math.max(0,Math.min(el._v.length-1,Math.round(el.scrollTop/RH)))];
 function wSet(el,v){let i=el._v.indexOf(v);if(i<0)i=el._v.reduce((b,x,j)=>Math.abs(x-v)<Math.abs(el._v[b]-v)?j:b,0);el.scrollTop=i*RH}
 function showT(){wSet(W.Ih,Math.floor(sIni/60));wSet(W.Im,sIni%60);wSet(W.Fh,Math.floor(sFin/60));wSet(W.Fm,sFin%60)}
@@ -390,14 +390,16 @@ function readT(){sIni=wGet(W.Ih)*60+wGet(W.Im);const fh=wGet(W.Fh);sFin=fh>=24?1
 Object.values(W).forEach(el=>el.addEventListener('click',e=>{const d=e.target.closest('div');if(!d||d===el||d.classList.contains('pad'))return;const i=[...el.children].indexOf(d)-1;el.scrollTo({top:i*RH,behavior:'smooth'})}));
 function pickMark(){[...$('sPick').children].forEach(c=>c.style.outline=c.dataset.k===sKind?'2px solid var(--olive)':'')}
 $('grid').addEventListener('click',e=>{const b=e.target.closest('.slot');if(!b)return;ensureDraft();const d=+b.dataset.d;
- if(b.classList.contains('add')){edit={d,i:-1};sIni=12*60;sFin=14*60;sKind='C';$('sDel').hidden=true}
- else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;$('sDel').hidden=f.length<2}
+ if(b.classList.contains('add')){edit={d,i:-1};const e0=parse(draft[d]).length===0;sIni=e0?0:12*60;sFin=e0?1440:14*60;sKind='C';$('sDel').hidden=true}
+ else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;$('sDel').hidden=false}
  $('sTit').textContent=GG[d]+(edit.i<0?' · nuova fascia':' · fascia');pickMark();$('dlgS').showModal();showT();requestAnimationFrame(showT)});
 function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a);draft[edit.d]=ser(a);renderGrid()}
 // dipinge [ini,fin) con il modo scelto e ricompone i punti di inizio
 function paint(day,ini,fin,k){
  const a=parse(draft[day]).sort((x,y)=>x.h<y.h?-1:1),m=new Array(1440).fill(null);
  a.forEach((x,i)=>{const s0=mi(x.h),e0=i+1<a.length?mi(a[i+1].h):1440;for(let t=s0;t<e0;t++)m[t]=x.k});
+ let k0=null;for(let j=1;j<=7&&!k0;j++){const q=parse(draft[(day-j+7)%7]).sort((x,y)=>x.h<y.h?-1:1);if(q.length)k0=q[q.length-1].k}
+ for(let t=0;t<1440;t++)if(!m[t])m[t]=k0||'S';
  for(let t=ini;t<fin;t++)m[t]=k;
  const r=[];for(let t=0;t<1440;t++)if(m[t]&&(t===0||m[t]!==m[t-1]))r.push({h:hm(t),k:m[t]});
  draft[day]=ser(r);renderGrid();
@@ -410,7 +412,11 @@ $('sCan').addEventListener('click',()=>{if(!edit)return;readT();if(sFin<=sIni){t
  paint(edit.d,sIni,sFin,sKind);$('dlgS').close();if(!$('bSave').disabled)toast('Modifica pronta: premi Salva programma per inviarla')});
 $('bCopy').addEventListener('click',()=>{ensureDraft();for(let d=1;d<5;d++)draft[d]=draft[0];renderGrid();toast('Copiato, ora premi Salva')});
 $('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
-$('bSave').addEventListener('click',()=>{if(!draft)return;pub('set/programma',JSON.stringify(draft.map(p=>ser(parse(p)))));toast('Programma inviato')});
+// ogni giorno deve partire da 00:00: se manca, continua la modalità con cui finisce il giorno prima
+function fixDays(arr){const P=arr.map(p=>parse(p).sort((x,y)=>x.h<y.h?-1:1));if(P.every(a=>!a.length))return null;
+ for(let d=0;d<7;d++){if(P[d].length&&P[d][0].h==='00:00')continue;let k=null;for(let j=1;j<=7&&!k;j++){const q=P[(d-j+7)%7];if(q.length)k=q[q.length-1].k}P[d].unshift({h:'00:00',k})}
+ return P.map(ser)}
+$('bSave').addEventListener('click',()=>{if(!draft)return;const f=fixDays(draft);if(!f){toast('Aggiungi almeno una fascia con +');return}pub('set/programma',JSON.stringify(f));toast('Programma inviato')});
 // impostazioni
 $('bVac').addEventListener('click',()=>{const on=st.vacanza&&st.vacanza!=='off';if(on){pub('set/vacanza','off');return}
  const v=$('vacData').value;if(!v){toast('Scegli prima l\'ultimo giorno di vacanza');$('vacData').focus();return}pub('set/vacanza',v)});
