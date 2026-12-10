@@ -94,7 +94,7 @@ input[type=number].sm{width:6em}
 .slot{cursor:pointer;border:0;font:inherit;text-align:left}
 .slot.add{display:grid;place-items:center;color:var(--olive2);background:var(--bg);border:1.5px dashed var(--line);font-size:22px;width:52px}
 .bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
-.tstep{display:flex;align-items:center;justify-content:space-between;gap:6px;margin:6px 0 10px}.tstep b{font-size:30px;font-variant-numeric:tabular-nums;min-width:92px;text-align:center}.tstep button{flex:1;padding:10px 0;border-radius:12px;border:1.5px solid var(--line);background:var(--bg);color:var(--ink);font:inherit;font-size:15px}
+.tw{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin:4px 0 12px}.tw label{display:block;text-align:center;margin-bottom:4px}.wh2{position:relative;display:flex;justify-content:center;align-items:center;gap:2px;background:var(--bg);border:1.5px solid var(--line);border-radius:14px;padding:0 6px}.wh2::before{content:'';position:absolute;left:6px;right:6px;top:50%;height:38px;margin-top:-19px;border-radius:10px;background:color-mix(in srgb,var(--olive) 18%,transparent);pointer-events:none}.sbar{flex-wrap:nowrap}.sbar .btn{flex:1;padding-left:6px;padding-right:6px;white-space:nowrap}.wh2 span{font-size:22px;font-weight:600}.wh{height:114px;width:52px;overflow-y:scroll;scroll-snap-type:y mandatory;scrollbar-width:none;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;position:relative;z-index:1;-webkit-mask-image:linear-gradient(transparent,#000 30%,#000 70%,transparent);mask-image:linear-gradient(transparent,#000 30%,#000 70%,transparent)}.wh::-webkit-scrollbar{display:none}.wh div{height:38px;line-height:38px;text-align:center;font-size:22px;font-weight:600;font-variant-numeric:tabular-nums;scroll-snap-align:center}.wh .pad{scroll-snap-align:none}
 .bar.dirty{position:sticky;bottom:calc(10px + env(safe-area-inset-bottom));z-index:5;background:var(--card,#fff);padding:10px;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.18);flex-wrap:nowrap}
 .bar.dirty #bCopy{display:none}
 .fig{position:relative;height:220px;margin-top:8px}.fig svg{position:absolute;inset:0;width:100%;height:100%}
@@ -188,13 +188,11 @@ input[type=number].sm{width:6em}
 
 <dialog id="dlg"><b style="font-size:18px">Sostituisci fino al prossimo cambio</b><div class="pick" id="pick"></div><button class="btn ghost" id="close" style="width:100%">Annulla</button></dialog>
 <dialog id="dlgS"><b style="font-size:18px" id="sTit">Fascia</b>
- <label>Inizio</label>
- <div class="tstep" data-w="Ini"><button type="button" data-s="-60">−1 h</button><button type="button" data-s="-15">−15′</button><b id="vIni" aria-live="polite">--:--</b><button type="button" data-s="15">+15′</button><button type="button" data-s="60">+1 h</button></div>
- <label>Fine</label>
- <div class="tstep" data-w="Fin"><button type="button" data-s="-60">−1 h</button><button type="button" data-s="-15">−15′</button><b id="vFin" aria-live="polite">--:--</b><button type="button" data-s="15">+15′</button><button type="button" data-s="60">+1 h</button></div>
+ <div class="tw"><div><label>Inizio</label><div class="wh2"><div class="wh" id="wIh" aria-label="Ora inizio"></div><span>:</span><div class="wh" id="wIm" aria-label="Minuti inizio"></div></div></div>
+ <div><label>Fine</label><div class="wh2"><div class="wh" id="wFh" aria-label="Ora fine"></div><span>:</span><div class="wh" id="wFm" aria-label="Minuti fine"></div></div></div></div>
  <label>Modalità</label>
  <div class="pick" id="sPick"></div>
- <div class="bar"><button class="btn ghost" id="sDel">Elimina fascia</button><button class="btn ghost" id="sX">Annulla</button><button class="btn" id="sCan">Fatto</button></div></dialog>
+ <div class="bar sbar"><button class="btn ghost" id="sDel">Elimina</button><button class="btn ghost" id="sX">Annulla</button><button class="btn" id="sCan">Fatto</button></div></dialog>
 <div class="toast" id="toast" role="status"></div>
 
 <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
@@ -382,12 +380,19 @@ $('sPick').innerHTML=M.map(m=>`<button data-k="${m.k}" style="background:${m.b}"
 const hm=t=>{t=Math.max(0,Math.min(1440,t));return t>=1440?'24:00':String(Math.floor(t/60)).padStart(2,'0')+':'+String(t%60).padStart(2,'0')};
 const mi=h=>{const [x,y]=h.split(':').map(Number);return x*60+y};
 let sIni=0,sFin=0,sKind='C';
-function showT(){$('vIni').textContent=hm(sIni);$('vFin').textContent=hm(sFin)}
+const RH=38,P2=n=>String(n).padStart(2,'0');
+function mkWheel(id,vals){const el=$(id);el._v=vals;el.innerHTML='<div class="pad"></div>'+vals.map(v=>`<div>${P2(v)}</div>`).join('')+'<div class="pad"></div>';return el}
+const W={Ih:mkWheel('wIh',[...Array(24).keys()]),Im:mkWheel('wIm',[...Array(12).keys()].map(i=>i*5)),Fh:mkWheel('wFh',[...Array(25).keys()]),Fm:mkWheel('wFm',[...Array(12).keys()].map(i=>i*5))};
+const wGet=el=>el._v[Math.max(0,Math.min(el._v.length-1,Math.round(el.scrollTop/RH)))];
+function wSet(el,v){let i=el._v.indexOf(v);if(i<0)i=el._v.reduce((b,x,j)=>Math.abs(x-v)<Math.abs(el._v[b]-v)?j:b,0);el.scrollTop=i*RH}
+function showT(){wSet(W.Ih,Math.floor(sIni/60));wSet(W.Im,sIni%60);wSet(W.Fh,Math.floor(sFin/60));wSet(W.Fm,sFin%60)}
+function readT(){sIni=wGet(W.Ih)*60+wGet(W.Im);const fh=wGet(W.Fh);sFin=fh>=24?1440:fh*60+wGet(W.Fm)}
+Object.values(W).forEach(el=>el.addEventListener('click',e=>{const d=e.target.closest('div');if(!d||d===el||d.classList.contains('pad'))return;const i=[...el.children].indexOf(d)-1;el.scrollTo({top:i*RH,behavior:'smooth'})}));
 function pickMark(){[...$('sPick').children].forEach(c=>c.style.outline=c.dataset.k===sKind?'2px solid var(--olive)':'')}
 $('grid').addEventListener('click',e=>{const b=e.target.closest('.slot');if(!b)return;ensureDraft();const d=+b.dataset.d;
  if(b.classList.contains('add')){edit={d,i:-1};sIni=12*60;sFin=14*60;sKind='C';$('sDel').hidden=true}
  else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;$('sDel').hidden=f.length<2}
- $('sTit').textContent=GG[d]+(edit.i<0?' · nuova fascia':' · fascia');showT();pickMark();$('dlgS').showModal()});
+ $('sTit').textContent=GG[d]+(edit.i<0?' · nuova fascia':' · fascia');pickMark();$('dlgS').showModal();showT();requestAnimationFrame(showT)});
 function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a);draft[edit.d]=ser(a);renderGrid()}
 // dipinge [ini,fin) con il modo scelto e ricompone i punti di inizio
 function paint(day,ini,fin,k){
@@ -398,13 +403,10 @@ function paint(day,ini,fin,k){
  draft[day]=ser(r);renderGrid();
 }
 $('sPick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;sKind=b.dataset.k;pickMark()});
-document.querySelectorAll('.tstep').forEach(el=>el.addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const n=+b.dataset.s;
- if(el.dataset.w==='Ini'){sIni=Math.max(0,Math.min(1425,Math.round((sIni+n)/15)*15));if(sFin<=sIni)sFin=Math.min(1440,sIni+15)}
- else{sFin=Math.max(15,Math.min(1440,Math.round((sFin+n)/15)*15));if(sIni>=sFin)sIni=Math.max(0,sFin-15)}
- showT()}));
+
 $('sX').addEventListener('click',()=>$('dlgS').close());
 $('sDel').addEventListener('click',()=>{updSlot(a=>a.splice(edit.i,1));$('dlgS').close()});
-$('sCan').addEventListener('click',()=>{if(!edit)return;if(sFin<=sIni){toast('La fine deve essere dopo l\'inizio');return}
+$('sCan').addEventListener('click',()=>{if(!edit)return;readT();if(sFin<=sIni){toast('La fine deve essere dopo l\'inizio');return}
  paint(edit.d,sIni,sFin,sKind);$('dlgS').close();if(!$('bSave').disabled)toast('Modifica pronta: premi Salva programma per inviarla')});
 $('bCopy').addEventListener('click',()=>{ensureDraft();for(let d=1;d<5;d++)draft[d]=draft[0];renderGrid();toast('Copiato, ora premi Salva')});
 $('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
