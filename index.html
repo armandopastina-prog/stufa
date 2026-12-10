@@ -283,13 +283,14 @@ function render(){
  renderGrid();
 }
 function dur(s){s=+s||0;const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} g ${h} h`:h?`${h} h ${m} min`:`${m} min`}
+function verCmp(a,b){const p=v=>String(v).match(/\d+/g)?.map(Number)||[];const x=p(a),y=p(b);for(let i=0;i<Math.max(x.length,y.length);i++){const d=(x[i]||0)-(y[i]||0);if(d)return d}return 0}
 function renderSys(){
  let d=null;try{d=JSON.parse(st.diag||'null')}catch(e){}
  if(d){const ok=v=>v?'ok':'non risponde',sig=r=>r==null?'--':r+' dBm ('+(r>-60?'ottimo':r>-70?'buono':r>-80?'debole':'scarso')+')';
   const rows=[['Versione',d.ver],['Acceso da',dur(d.uptime_s)],['Ultimo riavvio',d.reset],['Segnale Wi-Fi',sig(d.rssi)],['Indirizzo',d.ip],['Stufa Mill',ok(d.mill_ok)],['DIRIGERA',ok(d.dirigera_ok)],['Memoria libera',d.heap_free!=null?Math.round(d.heap_free/1024)+' KB (min '+Math.round((d.heap_min||0)/1024)+' KB)':'--'],['Riconnessioni MQTT',d.mqtt_reconnects],['Ultimo errore',d.last_err?d.last_err+(d.last_err_age_s!=null?' ('+dur(d.last_err_age_s)+' fa)':''):'nessuno']];
   $('diag').innerHTML=rows.map(([k,v])=>`<div class="r" style="min-height:30px"><small>${k}</small><span>${esc(v??'--')}</span></div>`).join('')}
  let u=null;try{u=JSON.parse(st.aggiornamento||'null')}catch(e){}
- if(u){const nuova=u.ver_disponibile&&u.ver_disponibile!==u.ver_installata;
+ if(u){const nuova=u.ver_disponibile&&u.ver_installata&&verCmp(u.ver_disponibile,u.ver_installata)>0;
   $('upd').innerHTML=`<div class="r" style="min-height:30px"><small>Installata</small><span>${esc(u.ver_installata||'--')}</span></div><div class="r" style="min-height:30px"><small>Disponibile</small><span>${esc(u.ver_disponibile||'--')}</span></div><div class="r" style="min-height:30px"><small>Stato</small><span>${esc(u.stato==='in_corso'?'aggiornamento in corso…':u.stato||'--')}</span></div>`;
   $('bUpd').disabled=!nuova||u.stato==='in_corso';$('bUpd').textContent=nuova?'Aggiorna a '+u.ver_disponibile:'Già aggiornato'}
  let w=null;try{w=JSON.parse(st.settimana||'null')}catch(e){}
