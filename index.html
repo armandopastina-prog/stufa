@@ -337,7 +337,7 @@ $('pick').innerHTML=M.map(m=>`<button data-m="${m.t}" style="background:${m.b}">
  '<button data-m="programma" style="background:var(--bg);border:1.5px solid var(--line)">Torna al programma</button>'+
  '<button data-m="spento" id="bPow" style="background:var(--bg);border:1.5px solid var(--line)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 3v8"/><path d="M6.3 7.3a8 8 0 1 0 11.4 0"/></svg><span>Spegni stufa</span></button>';
 $('bSost').addEventListener('click',()=>{const off=isOff();$('bPow').dataset.m=off?'programma':'spento';$('bPow').querySelector('span').textContent=off?'Accendi stufa (torna al programma)':'Spegni stufa';$('dlg').showModal()});
-function isOff(){return st.stufa==='spenta'||st.modo==='Spenta'}
+function isOff(){return st.spenta==='1'||st.stufa==='spenta'||st.modo==='Spenta'}
 $('close').addEventListener('click',()=>$('dlg').close());
 $('pick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;pub('set/modo',b.dataset.m);$('dlg').close()});
 $('bAuto').addEventListener('click',()=>pub('set/auto',st.auto==='off'?'on':'off'));
