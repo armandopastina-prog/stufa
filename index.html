@@ -149,6 +149,10 @@ input[type=number].sm{width:6em}
   </section>
 
   <section id="vSys" hidden>
+   <div class="card"><div class="r"><div><h3>Limite consumi casa</h3><small id="limTxt">Pausa della stufa se la casa supera la soglia</small></div><label class="sw"><input type="checkbox" id="swLim" aria-label="Limite consumi"><i></i></label></div>
+    <div class="r"><small>Casa adesso</small><b id="casaW">--</b></div>
+    <div class="r"><small>Pausa sopra</small><span><input type="number" class="sm" id="sogW" step="100" min="1000" max="6000" aria-label="Soglia"> W</span></div>
+    <div class="r"><small>Riparte sotto (casa + stufa)</small><span><input type="number" class="sm" id="rieW" step="100" min="500" max="6000" aria-label="Rientro"> W</span></div></div>
    <div class="card"><h3>Vacanza</h3>
     <div class="r"><small id="vacTxt">Non attiva</small><span><input type="date" id="vacData" aria-label="Ultimo giorno di vacanza"> <button class="btn" id="bVac">Attiva</button></span></div>
     <div class="r"><small>Antigelo durante la vacanza</small><span><input type="number" class="sm" id="antig" step="0.5" min="5" max="15" aria-label="Antigelo"> °C</span></div></div>
@@ -253,7 +257,7 @@ function render(){
  const ob=num(st.obiettivo);
  $('sub').textContent=st.modo?`${st.modo}${ob!=null?' · obiettivo '+fmt(ob)+' °C':''}`:'In attesa dei dati della stufa';
  $('cMode').textContent=(st.vacanza&&st.vacanza!=='off')?'Vacanza':st.modo?(st.sostituita==='1'?st.modo+' (sostituita)':st.modo):'--';
- const sMap={scalda:'Sta scaldando',pausa:'In pausa',sicura:'Modalità sicura',manuale:'App Mill',finestra:'Finestra aperta',spenta:'Stufa spenta',avvio:'Avvio anticipato'};
+ const sMap={scalda:'Sta scaldando',pausa:'In pausa',sicura:'Modalità sicura',manuale:'App Mill',finestra:'Finestra aperta',spenta:'Stufa spenta',limite:'Pausa per consumi',avvio:'Avvio anticipato'};
  $('cState').textContent=sMap[st.stufa]||'--';$('cState').classList.toggle('heat',st.stufa==='scalda');$('cState').classList.toggle('warn',st.stufa==='finestra'||st.finestra==='1');
  $('glow').setAttribute('opacity',st.stufa==='scalda'?'1':'0');
  const h=num(st.umidita);$('cHum').hidden=h==null;$('cHum').textContent='Umidità '+Math.round(h)+'%';
@@ -277,13 +281,23 @@ function render(){
  let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}
  const kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €';
  $('kOggi').textContent=kw(c.oggi_kwh);$('eOggi').textContent=eu(c.oggi_eur);$('kIeri').textContent=kw(c.ieri_kwh);$('eIeri').textContent=eu(c.ieri_eur);
- renderSys();
+ renderLim();renderSys();
  if(!$('vStor').hidden)renderChart();
  if(!document.activeElement||document.activeElement.type!=='range')renderModes();
  renderGrid();
 }
 function dur(s){s=+s||0;const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} g ${h} h`:h?`${h} h ${m} min`:`${m} min`}
 function verCmp(a,b){const p=v=>String(v).match(/\d+/g)?.map(Number)||[];const x=p(a),y=p(b);for(let i=0;i<Math.max(x.length,y.length);i++){const d=(x[i]||0)-(y[i]||0);if(d)return d}return 0}
+function renderLim(){
+ let l={};try{l=JSON.parse(st.limite||'{}')}catch(e){}
+ const w=num(st.casa_w);$('casaW').textContent=w==null?'--':Math.round(w)+' W';
+ $('swLim').checked=l.attivo!==0&&l.attivo!=='0';
+ const ae=document.activeElement;
+ if(ae!==$('sogW')&&l.soglia_w!=null)$('sogW').value=l.soglia_w;
+ if(ae!==$('rieW')&&l.rientro_w!=null)$('rieW').value=l.rientro_w;
+ $('limTxt').textContent=(l.in_pausa==1)?'Stufa in pausa: la casa consuma troppo'+(l.da?' (dalle '+l.da+')':''):(l.attivo==0||l.attivo==='0')?'Disattivato':'Pausa della stufa se la casa supera la soglia';
+ const c=$('cHum');if(w!=null){c.hidden=false;c.textContent=(num(st.umidita)!=null?'Umidità '+Math.round(num(st.umidita))+'% · ':'')+'Casa '+(w/1000).toFixed(1).replace('.',',')+' kW'}
+}
 function renderSys(){
  let d=null;try{d=JSON.parse(st.diag||'null')}catch(e){}
  if(d){const ok=v=>v?'ok':'non risponde',sig=r=>r==null?'--':r+' dBm ('+(r>-60?'ottimo':r>-70?'buono':r>-80?'debole':'scarso')+')';
@@ -378,6 +392,9 @@ $('allMin').addEventListener('change',()=>{const v=+$('allMin').value;if(v>=5&&v
 $('prezzo').addEventListener('change',()=>{const v=+$('prezzo').value;if(v>=0&&v<=2)pub('set/prezzo',v.toFixed(2))});
 $('swAnt').addEventListener('change',()=>pub('set/anticipo',$('swAnt').checked?'on':'off'));
 $('swFin').addEventListener('change',()=>pub('set/finestra_on',$('swFin').checked?'on':'off'));
+$('swLim').addEventListener('change',()=>pub('set/limite_on',$('swLim').checked?'on':'off'));
+$('sogW').addEventListener('change',()=>{const v=Math.round(+$('sogW').value);if(v>=1000){pub('set/soglia_w',String(v));toast('Soglia: '+v+' W')}});
+$('rieW').addEventListener('change',()=>{const v=Math.round(+$('rieW').value);if(v>=500){pub('set/rientro_w',String(v));toast('Rientro: '+v+' W')}});
 $('swPres').addEventListener('change',()=>pub('set/presenza_on',$('swPres').checked?'on':'off'));
 $('bFuori').addEventListener('click',()=>{pub('set/presenza','fuori');toast('Fuori casa: stufa in Assente')});
 $('bCasa').addEventListener('click',()=>{pub('set/presenza','casa');toast('A casa: torna il programma')});
