@@ -391,15 +391,17 @@ Object.values(W).forEach(el=>el.addEventListener('click',e=>{const d=e.target.cl
 function pickMark(){[...$('sPick').children].forEach(c=>c.style.outline=c.dataset.k===sKind?'2px solid var(--olive)':'')}
 $('grid').addEventListener('click',e=>{const b=e.target.closest('.slot');if(!b)return;ensureDraft();const d=+b.dataset.d;
  if(b.classList.contains('add')){edit={d,i:-1};const e0=parse(draft[d]).length===0;sIni=e0?0:12*60;sFin=e0?1440:14*60;sKind='C';$('sDel').hidden=true}
- else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;$('sDel').hidden=false}
+ else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;edit.o={s:sIni,e:sFin};$('sDel').hidden=false}
  $('sTit').textContent=GG[d]+(edit.i<0?' · nuova fascia':' · fascia');pickMark();$('dlgS').showModal();showT();requestAnimationFrame(showT)});
 function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a);draft[edit.d]=ser(a);renderGrid()}
 // dipinge [ini,fin) con il modo scelto e ricompone i punti di inizio
-function paint(day,ini,fin,k){
+function paint(day,ini,fin,k,o){
  const a=parse(draft[day]).sort((x,y)=>x.h<y.h?-1:1),m=new Array(1440).fill(null);
  a.forEach((x,i)=>{const s0=mi(x.h),e0=i+1<a.length?mi(a[i+1].h):1440;for(let t=s0;t<e0;t++)m[t]=x.k});
  let k0=null;for(let j=1;j<=7&&!k0;j++){const q=parse(draft[(day-j+7)%7]).sort((x,y)=>x.h<y.h?-1:1);if(q.length)k0=q[q.length-1].k}
  for(let t=0;t<1440;t++)if(!m[t])m[t]=k0||'S';
+ // fascia modificata: il tempo che lascia libero va alla fascia prima (se accorci l'inizio) o a quella dopo (se accorci la fine)
+ if(o){const pk=o.s>0?m[o.s-1]:(k0||'S'),nk=o.e<1440?m[o.e]:pk;for(let t=o.s;t<o.e;t++)m[t]=t<ini?pk:nk}
  for(let t=ini;t<fin;t++)m[t]=k;
  const r=[];for(let t=0;t<1440;t++)if(m[t]&&(t===0||m[t]!==m[t-1]))r.push({h:hm(t),k:m[t]});
  draft[day]=ser(r);renderGrid();
@@ -409,7 +411,7 @@ $('sPick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b
 $('sX').addEventListener('click',()=>$('dlgS').close());
 $('sDel').addEventListener('click',()=>{updSlot(a=>a.splice(edit.i,1));$('dlgS').close()});
 $('sCan').addEventListener('click',()=>{if(!edit)return;readT();if(sFin<=sIni){toast('La fine deve essere dopo l\'inizio');return}
- paint(edit.d,sIni,sFin,sKind);$('dlgS').close();if(!$('bSave').disabled)toast('Modifica pronta: premi Salva programma per inviarla')});
+ paint(edit.d,sIni,sFin,sKind,edit.o);$('dlgS').close();if(!$('bSave').disabled)toast('Modifica pronta: premi Salva programma per inviarla')});
 $('bCopy').addEventListener('click',()=>{ensureDraft();for(let d=1;d<5;d++)draft[d]=draft[0];renderGrid();toast('Copiato, ora premi Salva')});
 $('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
 // ogni giorno deve partire da 00:00: se manca, continua la modalità con cui finisce il giorno prima
