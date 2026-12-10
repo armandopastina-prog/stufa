@@ -52,3 +52,9 @@
 
 // Aggiornamento del firmware via Wi-Fi (OTA). Lascia OTA_PASSWORD "" per disattivarlo.
 #define OTA_PASSWORD ""   // segreto: letto dalla memoria dell'ESP32
+
+// Misuratore di potenza della casa (Tuya, protocollo locale 3.5). Vuoti = funzione limite disattivata.
+#define TUYA_CASA_IP  ""
+#define TUYA_CASA_ID  ""   // segreto: letto dalla memoria dell'ESP32
+#define TUYA_CASA_KEY ""   // segreto: letto dalla memoria dell'ESP32
+

@@ -21,6 +21,8 @@
 #include <ArduinoOTA.h>
 #include "mbedtls/sha256.h"
 #include "mbedtls/base64.h"
+#include "mbedtls/gcm.h"
+#include "mbedtls/md.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include <Update.h>
@@ -35,7 +37,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.10-r6"
+#define FW_VERSION "2026.12.10-r7"
 
 WebServer server(80);
 Preferences prefs;
@@ -43,7 +45,13 @@ Preferences prefs;
 // ---------------------------------------------------------------- SEGRETI (memoria dell'ESP32, namespace "segreti")
 // Se in config.h c'e' un valore non vuoto lo salva in memoria (solo se diverso); poi usa sempre quello in memoria.
 // Una build compilata con i segreti vuoti continua quindi a funzionare con quelli gia' salvati.
+#ifndef TUYA_CASA_ID
+#define TUYA_CASA_IP  ""
+#define TUYA_CASA_ID  ""
+#define TUYA_CASA_KEY ""
+#endif
 String wifiSsid, wifiPass, tgToken, mqUser, mqPass, otaPass;
+String tyIp, tyId, tyKey;      // misuratore di potenza della casa (Tuya): indirizzo, id e chiave locale
 bool segretiMigrati = false;   // true se all'avvio almeno un valore di config.h e' stato salvato in memoria
 
 void segretiCarica() {
@@ -60,6 +68,9 @@ void segretiCarica() {
   uno("mqUser", MQTT_USER, mqUser);
   uno("mqPass", MQTT_PASS, mqPass);
   uno("otaPass", OTA_PASSWORD, otaPass);
+  uno("tyIp", TUYA_CASA_IP, tyIp);
+  uno("tyId", TUYA_CASA_ID, tyId);
+  uno("tyKey", TUYA_CASA_KEY, tyKey);
   s.end();
 }
 
@@ -84,6 +95,12 @@ char sostituisci = 0;
 // Stufa spenta (da Sostituisci / "spegni"): resta spenta finche' non arriva un altro modo; solo protezione antigelo.
 // Salvata in memoria: vale anche dopo un riavvio.
 bool stufaSpenta = false;
+// Limite di potenza della casa: stufa in pausa se la casa consuma troppo (misuratore Tuya)
+bool limiteOn = true;           // funzione attiva (salvato)
+int sogliaW = 3200, rientroW = 2800;   // salvati
+bool inPausaLimite = false;     // pausa in corso per potenza
+bool pausaLimiteAttiva() { return inPausaLimite && limiteOn; }
+String testoCasa();
 int sostFascia = -1;
 
 bool oraLocale(struct tm &t) { return getLocalTime(&t, 10); }
@@ -310,7 +327,7 @@ bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, i
 void aggiornaAnticipo() {
   modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
   char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
-  bool possibile = anticipoOn && attivo && !stufaSpenta && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+  bool possibile = anticipoOn && attivo && !stufaSpenta && !pausaLimiteAttiva() && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
                    tempModo(m) > tempModo(att);
   bool prima = anticipoInCorso;
   if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
@@ -328,6 +345,7 @@ void aggiornaAnticipo() {
 // Obiettivo effettivo: spenta (antigelo) > vacanza > fuori casa > avvio anticipato > programma/sostituzione
 float obiettivo() {
   if (stufaSpenta) return antigelo;   // spenta: scalda solo se la stanza scende sotto l'antigelo
+  if (pausaLimiteAttiva()) return antigelo;   // casa oltre il limite di potenza: pausa (resta l'antigelo)
   if (inVacanza()) return antigelo;
   if (fuoriAttivo()) return tAssente;
   if (anticipoInCorso) return tempModo(anticipoModo);
@@ -811,6 +829,7 @@ String testoStato() {
   }
   String stufa = nomeStato(); stufa.replace("&agrave;", "à");
   s += "\nStufa: " + stufa;
+  s += "\n" + testoCasa();
   String pc = prossimoCambio();
   if (pc.length()) s += "\nProssimo cambio: " + pc;
   s += "\nTemperature: Comfort " + String(tComfort, 1) + ", Sonno " + String(tSonno, 1) + ", Assente " + String(tAssente, 1);
@@ -826,6 +845,8 @@ const char *TG_AIUTO =
   "Comfort / Sonno / Assente - sostituisci fino al prossimo cambio di fascia\n"
   "Programma - torna a seguire il programma\n"
   "Spegni / Accendi - spegne la stufa finché non la riaccendi (resta l'antigelo) / la riaccende sul programma\n"
+  "Limite - potenza della casa e stato del limite; Limite on/off - attiva o spegne la pausa per potenza\n"
+  "Soglia 3200 / Rientro 2800 - watt della casa oltre cui la stufa va in pausa / sotto cui riparte\n"
   "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
   "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
@@ -851,6 +872,13 @@ String cmdAggiorna();
 String cmdVersione();
 String cmdRiavvia();
 String testoPresenzaLink(bool nuovo);
+String testoCasa();
+String cmdLimiteOn(String v);
+String cmdSoglia(const String &v, bool rientro);
+String limiteJson();
+bool casaValida();
+extern int casaW;
+extern String tyStato;
 
 // ---- impostazioni (comuni a Telegram, MQTT e pagina web). esitoOk = false se il valore non e' valido.
 String esito(bool ok, const String &testo) { esitoOk = ok; return testo; }
@@ -994,6 +1022,12 @@ String eseguiComando(String testo) {
   char lettera = parola == "comfort" ? 'C' : parola == "sonno" ? 'S' : parola == "assente" ? 'A' : 0;
   if (parola == "start" || parola == "stato") {
     return testoStato();
+  } else if (parola == "limite") {
+    return valore.isEmpty() ? testoCasa() : cmdLimiteOn(valore);
+  } else if (parola == "soglia" && valore.length()) {
+    return cmdSoglia(valore, false);
+  } else if (parola == "rientro" && valore.length()) {
+    return cmdSoglia(valore, true);
   } else if (parola == "spegni" || parola == "spento" || parola == "spenta") {
     return cmdSpenta(true);
   } else if (parola == "accendi" || parola == "acceso" || parola == "accesa") {
@@ -1359,7 +1393,8 @@ void mqPubblicaSeServe() {
   if (sTemp.length()) d["temperatura"] = serialized(sTemp);
   if (sUmid.length()) d["umidita"] = serialized(sUmid);
   const char *sModo = stufaSpenta ? "Spenta" : fuoriAttivo() ? "Assente (fuori casa)" : nomeModo(modo);
-  const char *sStufa = stufaSpenta ? "spenta" : stufaBreve();
+  const char *sStufa = stufaSpenta ? "spenta" : (pausaLimiteAttiva() && attivo) ? "limite" : stufaBreve();
+  String sLimite = limiteJson();
   d["modo"] = sModo;
   d["spenta"] = stufaSpenta ? 1 : 0;
   d["presenza"] = fuoriCasa ? "fuori" : "casa";
@@ -1382,8 +1417,10 @@ void mqPubblicaSeServe() {
   d["finestra_on"] = finestraOn ? "on" : "off";
   d["finestra"] = finestraAttiva ? 1 : 0;
   d["allarme_min"] = serialized(sAllarme);
+  d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
   String firma; serializeJson(d, firma);
   firma += sProg;
+  firma += sLimite;
   firma += sCons;
 
   if (mqPresenzaCambiata) { mqPresenzaCambiata = false; mqForzaPubblica = true; }
@@ -1403,6 +1440,7 @@ void mqPubblicaSeServe() {
   pub("obiettivo", sObiettivo);
   pub("stufa", sStufa);
   pub("spenta", stufaSpenta ? "1" : "0");
+  pub("limite", sLimite);
   pub("sostituita", sostituisci ? "1" : "0");
   pub("comfort", sComfort);
   pub("sonno", sSonno);
@@ -1478,6 +1516,9 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/finestra_on") risposta = cmdFinestra(v);
   else if (t == "set/prezzo") risposta = cmdPrezzo(v);
   else if (t == "set/allarme_min") risposta = cmdAllarme(v);
+  else if (t == "set/limite_on") risposta = cmdLimiteOn(v);
+  else if (t == "set/soglia_w") risposta = cmdSoglia(v, false);
+  else if (t == "set/rientro_w") risposta = cmdSoglia(v, true);
   else { comandoDaMqtt = false; return; }
   comandoDaMqtt = false;
   mqRispondi(risposta);
@@ -1833,6 +1874,9 @@ void diagJson(JsonDocument &d) {
   d["dirigera_ultimo_err"] = dgUltimoErr;
   d["presenza"] = fuoriCasa ? "fuori" : "casa";
   d["presenza_link"] = ntfyStato;
+  d["casa_w"] = casaValida() ? casaW : -1;
+  d["misuratore"] = tyStato;
+  d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
@@ -1853,6 +1897,7 @@ String testoDiagnostica() {
   s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta");
   s += "\nStufa Mill: " + String(millOk() ? "ok" : "non risponde");
   s += "\nDIRIGERA: " + String(dirigeraOk() ? "ok" : "non risponde");
+  s += "\n" + testoCasa();
   dgAzzeraSeNuovoGiorno();
   s += "\nDIRIGERA oggi: " + String(dgErrOggi) + " tentativi falliti, " + String(dgPerseOggi) + " letture perse (dopo 3 tentativi)";
   if (dgUltimoErr.length()) s += "\nUltimo errore DIRIGERA: " + dgUltimoErr;
@@ -2240,6 +2285,274 @@ void ntfyPoll() {
   mqForzaPubblica = true;
 }
 
+// ---------------------------------------------------------------- MISURATORE DELLA CASA (Tuya locale 3.5) E LIMITE DI POTENZA
+// Connessione TCP locale (porta 6668, niente TLS) tenuta aperta. Protocollo 3.5: pacchetti 0x6699, AES-128-GCM.
+// Negoziazione della chiave di sessione (comandi 3/4/5), poi ogni 10 s heartbeat (9) e richiesta del punto dati 6
+// (phase_a: tensione, corrente, potenza). Il misuratore risponde con aggiornamenti (comando 8).
+WiFiClient tyC;
+int tyFase = 0;                  // 0 scollegato, 1 negoziazione, 2 sessione aperta
+uint8_t tySess[16], tyNonce[16];
+uint32_t tySeq = 1;
+uint8_t tyBuf[1024]; size_t tyLen = 0;
+unsigned long tyUltimoTentativo = 0, tyUltimoInvio = 0, tyUltimoDato = 0, tyFaseDa = 0;
+int casaW = -1;                  // potenza della casa (W), -1 = mai letta
+unsigned long casaMs = 0;        // millis() dell'ultima lettura
+float casaV = NAN, casaA = NAN;
+int faseW = -1; unsigned long faseMs = 0;                 // potenza istantanea (phase_a), arriva solo a volte
+long eUltimo = -1; unsigned long eScattoMs = 0, eIntervallo = 0, eWMs = 0; int eW = -1;   // stima dal contatore
+String tyStato = "non configurato";
+// limite
+int limSopra = 0;                // letture consecutive sopra soglia
+unsigned long limDa = 0, limSottoDa = 0;   // inizio pausa / inizio del periodo sotto il rientro
+String limDaOra;                 // ora di inizio pausa (testo)
+int stufaWRif = 0;               // potenza della stufa usata per stimare il rientro
+bool tyAvvisatoGiu = false;
+bool casaDaPubblicare = false; int casaWPubblicata = -10000; unsigned long casaPubblicataMs = 0;
+
+bool casaValida() { return casaW >= 0 && casaMs && millis() - casaMs < 120000UL; }
+
+void tyHmac(const uint8_t *k, const uint8_t *d, size_t n, uint8_t out[32]) {
+  mbedtls_md_hmac(mbedtls_md_info_from_type(MBEDTLS_MD_SHA256), k, 16, d, n, out);
+}
+
+// Invia un pacchetto 3.5 cifrato con la chiave k
+bool tyInvia(const uint8_t *k, uint32_t cmd, const uint8_t *dati, size_t n) {
+  if (n > 400) return false;
+  uint8_t p[18 + 12 + 400 + 16 + 4];
+  uint32_t len = n + 28;
+  uint8_t h[18] = {0, 0, 0x66, 0x99, 0, 0,
+                   (uint8_t)(tySeq >> 24), (uint8_t)(tySeq >> 16), (uint8_t)(tySeq >> 8), (uint8_t)tySeq,
+                   (uint8_t)(cmd >> 24), (uint8_t)(cmd >> 16), (uint8_t)(cmd >> 8), (uint8_t)cmd,
+                   (uint8_t)(len >> 24), (uint8_t)(len >> 16), (uint8_t)(len >> 8), (uint8_t)len};
+  tySeq++;
+  memcpy(p, h, 18);
+  uint8_t *iv = p + 18;
+  esp_fill_random(iv, 12);
+  mbedtls_gcm_context g; mbedtls_gcm_init(&g);
+  bool ok = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, k, 128) == 0 &&
+            mbedtls_gcm_crypt_and_tag(&g, MBEDTLS_GCM_ENCRYPT, n, iv, 12, h + 4, 14, dati, p + 30, 16, p + 30 + n) == 0;
+  mbedtls_gcm_free(&g);
+  if (!ok) return false;
+  uint8_t *s = p + 30 + n + 16; s[0] = 0; s[1] = 0; s[2] = 0x99; s[3] = 0x66;
+  return tyC.write(p, 30 + n + 16 + 4) == 30 + n + 16 + 4;
+}
+
+void tyChiudi(const char *motivo) {
+  if (tyFase || tyC.connected()) Serial.printf("[TUYA] chiuso: %s\n", motivo);
+  tyC.stop(); tyFase = 0; tyLen = 0;
+  tyStato = motivo;
+}
+
+// Interpreta il testo JSON di un pacchetto: cerca il punto dati 6 (phase_a)
+void tyDati(const char *js, size_t n) {
+  JsonDocument d;
+  if (deserializeJson(d, js, n)) return;
+  JsonObject dps = d["dps"].is<JsonObject>() ? d["dps"].as<JsonObject>() : d["data"]["dps"].as<JsonObject>();
+  if (dps.isNull()) return;
+  tyUltimoDato = millis();
+  // contatore di energia (punto dati 1, centesimi di kWh = 10 Wh): il misuratore lo manda a ogni scatto,
+  // quindi il tempo tra due scatti da' la potenza media: W = 10 Wh * 3600 s / intervallo
+  if (dps["1"].is<long>()) {
+    long e = dps["1"].as<long>();
+    if (eUltimo >= 0 && e > eUltimo && e - eUltimo < 50) {
+      if (eScattoMs) {
+        unsigned long dt = millis() - eScattoMs;
+        if (dt > 500) { eW = (int)((e - eUltimo) * 36000000UL / dt); eIntervallo = dt / (e - eUltimo); eWMs = millis(); }
+      }
+      eScattoMs = millis();
+    }
+    eUltimo = e;
+  }
+  const char *fa = dps["6"] | (const char *)nullptr;
+  if (!fa) return;
+  uint8_t b[16]; size_t bl = 0;
+  if (mbedtls_base64_decode(b, sizeof(b), &bl, (const uint8_t *)fa, strlen(fa)) || bl < 8) return;
+  casaV = ((b[0] << 8) | b[1]) / 10.0f;
+  casaA = ((b[2] << 16) | (b[3] << 8) | b[4]) / 1000.0f;
+  faseW = (b[5] << 16) | (b[6] << 8) | b[7];
+  faseMs = millis();
+}
+
+// Potenza della casa: il valore istantaneo (phase_a) se recente, altrimenti la stima dal contatore.
+// Senza nuovi scatti la stima scende (se non scatta da T secondi la potenza e' al massimo 36000/T W).
+void casaAggiorna() {
+  if (tyFase != 2) return;   // sessione chiusa: casaMs invecchia e la funzione si sospende dopo 2 minuti
+  int w = -1; const char *fonte = "";
+  if (faseMs && millis() - faseMs < 25000UL) { w = faseW; fonte = "ok (istantanea)"; }
+  else if (eWMs && eScattoMs) {
+    unsigned long t = millis() - eScattoMs;
+    w = eW;
+    if (t > eIntervallo && t > 0) { int max = (int)(36000000UL / t); if (max < w) w = max; }
+    fonte = "ok (dal contatore)";
+  } else if (eUltimo >= 0 && millis() - tyFaseDa > 60000UL) {
+    // nessuno scatto da oltre un minuto dall'apertura: consumo basso (< 600 W)
+    unsigned long t = millis() - (eScattoMs ? eScattoMs : tyFaseDa);
+    w = (int)(36000000UL / t); fonte = "ok (dal contatore)";
+  }
+  if (w < 0) return;
+  casaW = w; casaMs = millis(); tyStato = fonte;
+  if (abs(casaW - casaWPubblicata) > 100) casaDaPubblicare = true;
+}
+
+void tyRicevi() {
+  while (tyC.available() && tyLen < sizeof(tyBuf)) tyBuf[tyLen++] = tyC.read();
+  while (tyLen >= 22) {
+    if (!(tyBuf[0] == 0 && tyBuf[1] == 0 && tyBuf[2] == 0x66 && tyBuf[3] == 0x99)) { tyChiudi("dati non validi"); return; }
+    uint32_t cmd = ((uint32_t)tyBuf[10] << 24) | ((uint32_t)tyBuf[11] << 16) | (tyBuf[12] << 8) | tyBuf[13];
+    uint32_t len = ((uint32_t)tyBuf[14] << 24) | ((uint32_t)tyBuf[15] << 16) | (tyBuf[16] << 8) | tyBuf[17];
+    if (len < 28 || len > sizeof(tyBuf) - 22) { tyChiudi("pacchetto troppo grande"); return; }
+    if (tyLen < 22 + len) return;   // pacchetto incompleto: aspetta il resto
+    size_t n = len - 28;
+    static uint8_t pt[1024];
+    const uint8_t *k = tyFase == 2 ? tySess : (const uint8_t *)tyKey.c_str();
+    mbedtls_gcm_context g; mbedtls_gcm_init(&g);
+    bool ok = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, k, 128) == 0 &&
+              mbedtls_gcm_auth_decrypt(&g, n, tyBuf + 18, 12, tyBuf + 4, 14, tyBuf + 18 + 12 + n, 16, tyBuf + 30, pt) == 0;
+    mbedtls_gcm_free(&g);
+    size_t usato = 22 + len;
+    memmove(tyBuf, tyBuf + usato, tyLen - usato); tyLen -= usato;
+    if (!ok) { tyChiudi("chiave non valida"); return; }
+    if (tyFase == 2) tyUltimoDato = millis();   // anche la risposta all'heartbeat dice che il misuratore c'e'
+    if (tyFase == 1 && cmd == 4) {
+      const uint8_t *p = n >= 52 ? pt + 4 : pt;   // codice di ritorno davanti
+      uint8_t atteso[32]; tyHmac((const uint8_t *)tyKey.c_str(), tyNonce, 16, atteso);
+      if (memcmp(atteso, p + 16, 32)) { tyChiudi("negoziazione non valida"); return; }
+      uint8_t risp[32]; tyHmac((const uint8_t *)tyKey.c_str(), p, 16, risp);
+      tyInvia((const uint8_t *)tyKey.c_str(), 5, risp, 32);
+      // chiave di sessione = AES-GCM(chiave locale, iv = nonce[0..12]) di (nonce XOR nonce remoto), primi 16 byte
+      uint8_t x[16], tag[16];
+      for (int i = 0; i < 16; i++) x[i] = tyNonce[i] ^ p[i];
+      mbedtls_gcm_init(&g);
+      mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, (const uint8_t *)tyKey.c_str(), 128);
+      mbedtls_gcm_crypt_and_tag(&g, MBEDTLS_GCM_ENCRYPT, 16, tyNonce, 12, nullptr, 0, x, tySess, 16, tag);
+      mbedtls_gcm_free(&g);
+      tyFase = 2; tyFaseDa = millis(); tyUltimoDato = millis();
+      tyInvia(tySess, 0x10, (const uint8_t *)"{}", 2);   // stato completo
+      tyUltimoInvio = 0;                                  // chiede subito la potenza
+      Serial.println("[TUYA] sessione aperta");
+    } else if (tyFase == 2) {
+      size_t i = 0;
+      while (i < n && pt[i] != '{') i++;
+      if (i < n) tyDati((const char *)pt + i, n - i);
+    }
+  }
+}
+
+void tyLoop() {
+  if (tyId.isEmpty() || tyKey.length() != 16 || tyIp.isEmpty()) { tyStato = "non configurato"; return; }
+  if (tyFase == 0) {
+    if (tyUltimoTentativo && millis() - tyUltimoTentativo < 15000UL) return;
+    tyUltimoTentativo = millis();
+    if (!tyC.connect(tyIp.c_str(), 6668, 2000)) { tyStato = "non raggiungibile"; return; }
+    tyC.setNoDelay(true);
+    esp_fill_random(tyNonce, 16);
+    tySeq = 1; tyLen = 0;
+    eUltimo = -1; eScattoMs = 0; eWMs = 0;   // dopo la riconnessione l'intervallo tra scatti riparte da zero
+    if (!tyInvia((const uint8_t *)tyKey.c_str(), 3, tyNonce, 16)) { tyChiudi("invio non riuscito"); return; }
+    tyFase = 1; tyFaseDa = millis();
+    return;
+  }
+  if (!tyC.connected()) { tyChiudi("connessione chiusa"); return; }
+  tyRicevi();
+  if (tyFase == 1 && millis() - tyFaseDa > 5000UL) { tyChiudi("nessuna risposta alla negoziazione"); return; }
+  if (tyFase == 2) {
+    if (millis() - tyUltimoDato > 45000UL) { tyChiudi("nessun dato da 45 s"); return; }
+    if (!tyUltimoInvio || millis() - tyUltimoInvio >= 10000UL) {
+      tyUltimoInvio = millis();
+      tyInvia(tySess, 9, (const uint8_t *)"{}", 2);                       // heartbeat
+      tyInvia(tySess, 0x12, (const uint8_t *)"{\"dpId\":[6]}", 12);       // aggiorna la potenza
+    }
+  }
+}
+
+// Logica del limite: chiamata a ogni nuova lettura e ogni secondo
+void limiteLoop() {
+  static unsigned long ultimo = 0, sopraDa = 0;
+  if (millis() - ultimo < 1000UL) return;
+  ultimo = millis();
+  casaAggiorna();
+  if (potenzaMill > 300) stufaWRif = (int)potenzaMill;   // potenza nominale della stufa (dalla Mill)
+  int stufaW = stufaWRif > 0 ? stufaWRif : 1300;
+  // misuratore assente da 2 minuti: funzione sospesa, la stufa continua normalmente (avviso una volta)
+  if (!casaValida()) {
+    if (casaMs && !tyAvvisatoGiu && limiteOn) {
+      tyAvvisatoGiu = true;
+      tgAvvisa("Misuratore di potenza della casa non raggiungibile da 2 minuti: limite sospeso, la stufa funziona normalmente.");
+    }
+    if (inPausaLimite) { inPausaLimite = false; limSopra = 0; limSottoDa = 0; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true; }
+    return;
+  }
+  if (tyAvvisatoGiu) { tyAvvisatoGiu = false; if (limiteOn) tgAvvisa("Misuratore di potenza di nuovo raggiungibile: limite attivo."); }
+  if (!limiteOn) { if (inPausaLimite) { inPausaLimite = false; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true; } return; }
+  if (!inPausaLimite) {
+    // pausa se la casa resta sopra la soglia per almeno 10 secondi di fila
+    if (casaW > sogliaW) { if (!sopraDa) sopraDa = millis(); } else sopraDa = 0;
+    if (sopraDa && millis() - sopraDa >= 10000UL) {
+      inPausaLimite = true; limDa = millis(); limDaOra = oraAdesso(); limSottoDa = 0; sopraDa = 0;
+      ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
+      Serial.printf("[LIMITE] casa %d W > %d: pausa\n", casaW, sogliaW);
+      if (!stufaSpenta && attivo) tgAvvisa("Casa a " + String(casaW) + " W (limite " + String(sogliaW) + " W): stufa in pausa.");
+    }
+  } else {
+    // rientro: casa + stufa sotto il rientro per 2 minuti di fila, e pausa di almeno 3 minuti.
+    // Se la stufa sta gia' assorbendo (es. antigelo) la sua potenza e' gia' nella misura della casa.
+    int stima = casaW + (potenzaUtile > 100 ? 0 : stufaW);
+    if (stima < rientroW) { if (!limSottoDa) limSottoDa = millis(); }
+    else limSottoDa = 0;
+    if (limSottoDa && millis() - limSottoDa >= 120000UL && millis() - limDa >= 180000UL) {
+      inPausaLimite = false; limSottoDa = 0; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
+      Serial.printf("[LIMITE] rientro: casa %d W + stufa %d W < %d\n", casaW, stufaW, rientroW);
+      if (!stufaSpenta && attivo) tgAvvisa("Consumi rientrati (casa " + String(casaW) + " W): stufa ripartita.");
+    }
+  }
+}
+
+String limiteJson() {
+  JsonDocument d;
+  d["attivo"] = limiteOn ? 1 : 0;
+  d["soglia_w"] = sogliaW;
+  d["rientro_w"] = rientroW;
+  d["in_pausa"] = pausaLimiteAttiva() ? 1 : 0;
+  d["da"] = pausaLimiteAttiva() ? limDaOra : String();
+  d["misuratore"] = tyStato;
+  String s; serializeJson(d, s); return s;
+}
+
+// Pubblica casa_w ogni 30 s o se cambia di oltre 100 W
+void casaPubblicaSeServe() {
+  if (!mqtt.connected() || !casaValida()) return;
+  if (!casaDaPubblicare && millis() - casaPubblicataMs < 30000UL) return;
+  casaDaPubblicare = false; casaPubblicataMs = millis(); casaWPubblicata = casaW;
+  mqtt.publish(mqTopic("casa_w").c_str(), String(casaW).c_str(), true);
+  mqtt.publish(mqTopic("stufa_w").c_str(), String(lroundf(potenzaUtile)).c_str(), true);
+}
+
+String cmdLimiteOn(String v) {
+  v.trim(); v.toLowerCase();
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  limiteOn = v == "on"; prefs.putBool("limOn", limiteOn); mqPresenzaCambiata = true; ultimoPoll = 0;
+  return esito(true, limiteOn ? "Limite di potenza attivo: pausa sopra " + String(sogliaW) + " W, rientro sotto " + String(rientroW) + " W."
+                              : String("Limite di potenza disattivato."));
+}
+String cmdSoglia(const String &v, bool rientro) {
+  float x;
+  if (!leggiNumero(v, x) || x < 500 || x > 15000) return esito(false, "Valore non valido: usa un numero di watt tra 500 e 15000.");
+  int w = lroundf(x);
+  if (rientro && w >= sogliaW) return esito(false, "Il rientro deve essere più basso della soglia (" + String(sogliaW) + " W).");
+  if (!rientro && w <= rientroW) return esito(false, "La soglia deve essere più alta del rientro (" + String(rientroW) + " W).");
+  if (rientro) { rientroW = w; prefs.putInt("limRie", w); } else { sogliaW = w; prefs.putInt("limSog", w); }
+  mqPresenzaCambiata = true;
+  return esito(true, String(rientro ? "Rientro" : "Soglia") + " impostato a " + String(w) + " W.");
+}
+
+String testoCasa() {
+  if (tyId.isEmpty()) return "Misuratore casa: non configurato";
+  String s = "Casa: " + (casaValida() ? String(casaW) + " W" : "-- (" + tyStato + ")");
+  s += "\nLimite: " + (limiteOn ? String("attivo, pausa sopra ") + sogliaW + " W, rientro sotto " + rientroW + " W" : String("spento"));
+  if (pausaLimiteAttiva()) s += "\nSTUFA IN PAUSA PER POTENZA dalle " + limDaOra;
+  return s;
+}
+
 void mqDiagSeServe() {
   if (mqAggPubblica) mqPubblicaAgg();
   if (mqDiagUltima && millis() - mqDiagUltima < 60000UL) return;
@@ -2365,6 +2678,7 @@ void paginaHome() {
          (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) + "&deg;</div><div class='u'>";
     h += isnan(umidita) ? String("&nbsp;") : "Umidit&agrave; " + String(umidita, 0) + "%";
     if (stufaSpenta) { cls = "sicura"; testoPill = "Stufa spenta"; }
+    else if (pausaLimiteAttiva() && attivo) { cls = "sicura"; testoPill = "Pausa per potenza"; }
     h += String("</div><span class='pl ") + cls + "'>" + testoPill + "</span>";
     struct tm ora;
     String pc = prossimoCambio();
@@ -2375,6 +2689,10 @@ void paginaHome() {
     if (stufaSpenta)
       h += "<br><b>Stufa spenta</b>: solo antigelo " + String(antigelo, 1) + "&deg;"
            "<form method='post' action='/sost' style='margin-top:8px'><button name='m' value=''>Accendi</button></form>";
+    if (!tyId.isEmpty())
+      h += "<br>Casa: <b>" + (casaValida() ? String(casaW) + " W" : String("--")) + "</b> &middot; limite " +
+           (limiteOn ? String(sogliaW) + "/" + String(rientroW) + " W" : String("spento")) +
+           (pausaLimiteAttiva() ? " &middot; <b>stufa in pausa per potenza</b> dalle " + limDaOra : String());
     if (fuoriAttivo()) h += "<br><b>Fuori casa</b>: Assente " + String(tAssente, 1) + "&deg; finch&eacute; non torni";
     if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
     if (anticipoInCorso)
@@ -2666,6 +2984,9 @@ void setup() {
   allarmeMin = prefs.getFloat("allMin", 15.0);
   ntfySetup();
   stufaSpenta = prefs.getBool("spenta", false);
+  limiteOn = prefs.getBool("limOn", true);
+  sogliaW = prefs.getInt("limSog", 3200);
+  rientroW = prefs.getInt("limRie", 2800);
   fuoriCasa = prefs.getBool("fuori", false);
   presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
@@ -2737,6 +3058,9 @@ void loop() {
     }
   }
   mqLoop();
+  tyLoop();
+  limiteLoop();
+  casaPubblicaSeServe();
   if (secondarieOk) ntfyPoll();
   aggLoop();
   if (secondarieOk) aggControllaLoop();
