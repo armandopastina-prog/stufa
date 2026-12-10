@@ -369,7 +369,9 @@ function conferma(btn,fn){if(btn.dataset.c){clearTimeout(+btn.dataset.c);delete 
  btn.dataset.t=btn.textContent;btn.textContent='Tocca ancora per confermare';btn.dataset.c=setTimeout(()=>{btn.textContent=btn.dataset.t;delete btn.dataset.c},4000)}
 $('bRst').addEventListener('click',e=>conferma(e.currentTarget,()=>pub('cmd','riavvia')));
 $('bUpd').addEventListener('click',e=>conferma(e.currentTarget,()=>pub('cmd','aggiorna')));
-if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js').catch(()=>{});
+if('serviceWorker' in navigator){let had=!!navigator.serviceWorker.controller;let rl=false;
+ navigator.serviceWorker.addEventListener('controllerchange',()=>{if(had&&!rl){rl=true;location.reload()}had=true});
+ navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).then(r=>{r.update();document.addEventListener('visibilitychange',()=>{if(!document.hidden)r.update()})}).catch(()=>{});}
 $('bVer').addEventListener('click',()=>{pub('cmd','versione');toast('Controllo in corso…')});
 const TABS=[['tModes','vModes'],['tProg','vProg'],['tStor','vStor'],['tSys','vSys']];
 TABS.forEach(([t,v])=>$(t).addEventListener('click',()=>{TABS.forEach(([t2,v2])=>{$(v2).hidden=v2!==v;$(t2).classList.toggle('sel',t2===t)});if(v==='vStor')renderChart()}));
