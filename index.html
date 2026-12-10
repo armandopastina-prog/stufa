@@ -94,6 +94,8 @@ input[type=number].sm{width:6em}
 .slot{cursor:pointer;border:0;font:inherit;text-align:left}
 .slot.add{display:grid;place-items:center;color:var(--olive2);background:var(--bg);border:1.5px dashed var(--line);font-size:22px;width:52px}
 .bar{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.bar.dirty{position:sticky;bottom:calc(10px + env(safe-area-inset-bottom));z-index:5;background:var(--card,#fff);padding:10px;border-radius:14px;box-shadow:0 4px 18px rgba(0,0,0,.18);flex-wrap:nowrap}
+.bar.dirty #bCopy{display:none}
 .fig{position:relative;height:220px;margin-top:8px}.fig svg{position:absolute;inset:0;width:100%;height:100%}
 .leg{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin-top:6px}.leg i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
 .kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:var(--bg);border-radius:14px;padding:10px 12px}.kpi b{display:block;font-size:24px;font-weight:500}
@@ -135,7 +137,7 @@ input[type=number].sm{width:6em}
   <section id="vProg" hidden>
    <div id="grid"></div>
    <p class="note">Tocca una fascia per cambiarla, il + per aggiungerne una.</p>
-   <div class="bar"><button class="btn" id="bSave" disabled>Salva programma</button><button class="btn ghost" id="bUndo" disabled>Annulla modifiche</button><button class="btn ghost" id="bCopy">Copia Lunedì su Mar–Ven</button></div>
+   <div class="bar" id="pBar"><button class="btn" id="bSave" disabled>Salva programma</button><button class="btn ghost" id="bUndo" disabled>Annulla modifiche</button><button class="btn ghost" id="bCopy">Copia Lunedì su Mar–Ven</button></div>
   </section>
 
   <section id="vStor" hidden>
@@ -236,7 +238,7 @@ function renderGrid(){
   fasce(d,true).map((x,i)=>{const m=M.find(y=>y.k===x.k);return `<button class="slot" data-d="${d}" data-i="${i}" style="--k:${m.c};background:${m.b}" aria-label="${g} ${m.n} dalle ${x.h}">${ICON[x.k]}${x.h}<br>${x.e}</button>`}).join('')}<button class="slot add" data-d="${d}" aria-label="Aggiungi fascia ${g}">+</button></div></div>`).join('');
  if($('grid')._h!==gh){$('grid').innerHTML=gh;$('grid')._h=gh}
  const dirty=!!draft&&JSON.stringify(draft)!==JSON.stringify(st.programma);
- $('bSave').disabled=!dirty;$('bUndo').disabled=!dirty;
+ $('bSave').disabled=!dirty;$('bUndo').disabled=!dirty;$('pBar').classList.toggle('dirty',dirty);
 }
 function renderChart(){
  const sv=$('chart');let h=null;try{h=JSON.parse(st.storia||'null')}catch(e){}
@@ -382,7 +384,7 @@ function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a
 
 $('sPick').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;const v=$('sOra').value;updSlot(a=>{a[edit.i].k=b.dataset.k;if(/^\d\d:\d\d$/.test(v))a[edit.i].h=v});$('dlgS').close()});
 $('sDel').addEventListener('click',()=>{updSlot(a=>a.splice(edit.i,1));$('dlgS').close()});
-$('sCan').addEventListener('click',()=>{const v=$('sOra').value;if(edit&&/^\d\d:\d\d$/.test(v))updSlot(a=>{if(a[edit.i])a[edit.i].h=v});$('dlgS').close()});
+$('sCan').addEventListener('click',()=>{const v=$('sOra').value;if(edit&&/^\d\d:\d\d$/.test(v))updSlot(a=>{if(a[edit.i])a[edit.i].h=v});$('dlgS').close();if(!$('bSave').disabled)toast('Modifica pronta: premi Salva programma per inviarla')});
 $('bCopy').addEventListener('click',()=>{ensureDraft();for(let d=1;d<5;d++)draft[d]=draft[0];renderGrid();toast('Copiato, ora premi Salva')});
 $('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
 $('bSave').addEventListener('click',()=>{if(!draft)return;pub('set/programma',JSON.stringify(draft.map(p=>ser(parse(p)))));toast('Programma inviato')});
