@@ -35,7 +35,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.09-r3"
+#define FW_VERSION "2026.12.10-r5"
 
 WebServer server(80);
 Preferences prefs;
@@ -81,6 +81,9 @@ String prog[7];
 
 // Sostituisci fino al prossimo cambio di fascia (non salvato)
 char sostituisci = 0;
+// Stufa spenta (da Sostituisci / "spegni"): resta spenta finche' non arriva un altro modo; solo protezione antigelo.
+// Salvata in memoria: vale anche dopo un riavvio.
+bool stufaSpenta = false;
 int sostFascia = -1;
 
 bool oraLocale(struct tm &t) { return getLocalTime(&t, 10); }
@@ -307,7 +310,7 @@ bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, i
 void aggiornaAnticipo() {
   modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
   char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
-  bool possibile = anticipoOn && attivo && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+  bool possibile = anticipoOn && attivo && !stufaSpenta && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
                    tempModo(m) > tempModo(att);
   bool prima = anticipoInCorso;
   if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
@@ -322,8 +325,9 @@ void aggiornaAnticipo() {
     Serial.printf("[ANTICIPO] %s\n", anticipoInCorso ? (String(nomeModo(anticipoModo)) + " alle " + hhmm(anticipoOra)).c_str() : "terminato");
 }
 
-// Obiettivo effettivo: vacanza > fuori casa > avvio anticipato > programma/sostituzione
+// Obiettivo effettivo: spenta (antigelo) > vacanza > fuori casa > avvio anticipato > programma/sostituzione
 float obiettivo() {
+  if (stufaSpenta) return antigelo;   // spenta: scalda solo se la stanza scende sotto l'antigelo
   if (inVacanza()) return antigelo;
   if (fuoriAttivo()) return tAssente;
   if (anticipoInCorso) return tempModo(anticipoModo);
@@ -366,7 +370,16 @@ String dirigeraUrl(const String &path) {
 }
 
 // Un solo client TLS per l'hub (certificato autofirmato), riusato a ogni chiamata.
-WiFiClientSecure dgClient;
+// E' un oggetto creato in memoria: dopo un errore di rete viene distrutto e ricreato, perche' un handshake
+// interrotto (es. dopo un calo del Wi-Fi) puo' lasciare il client in uno stato che non alloca piu' memoria.
+WiFiClientSecure *dgClientP = nullptr;
+#define dgClient (*dgClientP)
+void dgRicrea() {
+  if (dgClientP) { dgClientP->stop(); delete dgClientP; }
+  dgClientP = new WiFiClientSecure();
+  dgClientP->setInsecure();             // l'hub usa un certificato autofirmato
+  dgClientP->setHandshakeTimeout(8);    // secondi
+}
 
 void dgBegin(HTTPClient &http, const String &path) {
   http.setConnectTimeout(5000);
@@ -376,6 +389,27 @@ void dgBegin(HTTPClient &http, const String &path) {
 
 // Dopo un errore di rete chiude la connessione: la prossima chiamata ne apre una nuova.
 void dgReset(int rc) { if (rc <= 0) dgClient.stop(); }
+
+// Statistiche degli errori DIRIGERA (per la diagnostica). Si azzerano a mezzanotte.
+unsigned long dgErrOggi = 0, dgPerseOggi = 0;   // tentativi falliti / letture perse dopo 3 tentativi
+String dgUltimoErr;                              // ultimo errore con codice, memoria e ora
+int dgGiorno = -1;
+void dgAzzeraSeNuovoGiorno() {
+  struct tm t;
+  if (oraLocale(t) && t.tm_yday != dgGiorno) { if (dgGiorno >= 0) { dgErrOggi = 0; dgPerseOggi = 0; } dgGiorno = t.tm_yday; }
+}
+void dgRegistraErrore(const String &cosa) {
+  dgAzzeraSeNuovoGiorno();
+  dgErrOggi++;
+  dgUltimoErr = cosa + " (memoria " + String(ESP.getFreeHeap()) + ", blocco " + String(ESP.getMaxAllocHeap()) + ", " + oraAdesso() + ")";
+  Serial.printf("[DG] %s\n", dgUltimoErr.c_str());
+}
+void tgReset();
+// Prima di aprire una nuova connessione all'hub: se la memoria e' poca chiude Telegram (si ricollega da solo),
+// cosi' la lettura del termometro ha la precedenza.
+void dgPreparaMemoria() {
+  if (!dgClient.connected() && ESP.getMaxAllocHeap() < 60000) { tgReset(); Serial.println("[DG] memoria bassa: chiuso Telegram"); }
+}
 
 // Abbinamento: genera il codice, poi chiede di premere il tasto sull'hub.
 bool abbinaDirigera() {
@@ -422,6 +456,7 @@ bool abbinaDirigera() {
 
 // Cerca il sensore di temperatura nell'elenco dispositivi.
 bool trovaSensore() {
+  dgPreparaMemoria();
   HTTPClient http; http.useHTTP10(true);   // risposta grande: letta a flusso
   dgBegin(http, "/devices");
   http.addHeader("Authorization", "Bearer " + token);
@@ -467,13 +502,23 @@ bool trovaSensore() {
 }
 
 bool leggiTemperatura() {
+  dgPreparaMemoria();
   HTTPClient http; http.useHTTP10(true);
   dgBegin(http, "/devices/" + sensorId);
   http.addHeader("Authorization", "Bearer " + token);
+  unsigned long t0 = millis();
   int rc = http.GET();
   if (rc == 401) { token = ""; prefs.remove("token"); segnalaErrore("DIRIGERA", "token DIRIGERA rifiutato, rifai l'abbinamento"); http.end(); return false; }
   if (rc == 404) { sensorId = ""; prefs.remove("sensor"); http.end(); return false; }
-  if (rc != 200) { segnalaErrore("DIRIGERA", "DIRIGERA sensore HTTP " + String(rc)); http.end(); dgReset(rc); return false; }
+  if (rc != 200) {
+    char tls[64] = "";
+    if (rc <= 0) dgClient.lastError(tls, sizeof(tls));
+    dgRegistraErrore("HTTP " + String(rc) + " " + (rc <= 0 ? http.errorToString(rc) : String()) +
+                     (tls[0] ? String(" TLS: ") + tls : String()) + " dopo " + String(millis() - t0) + " ms");
+    segnalaErrore("DIRIGERA", "DIRIGERA sensore HTTP " + String(rc)); http.end();
+    if (rc <= 0) dgRicrea();   // errore di rete: client nuovo per il prossimo tentativo
+    return false;
+  }
 
   JsonDocument filtro;
   filtro["attributes"]["customName"] = true;
@@ -482,7 +527,11 @@ bool leggiTemperatura() {
   JsonDocument doc;
   DeserializationError e = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filtro));
   http.end();
-  if (e || doc["attributes"]["currentTemperature"].isNull()) { segnalaErrore("DIRIGERA", "lettura temperatura non valida"); return false; }
+  if (e || doc["attributes"]["currentTemperature"].isNull()) {
+    dgRegistraErrore(String("risposta non valida: ") + (e ? e.c_str() : "manca la temperatura"));
+    dgClient.stop();
+    segnalaErrore("DIRIGERA", "lettura temperatura non valida"); return false;
+  }
   tempStanza = doc["attributes"]["currentTemperature"].as<float>();
   umidita = doc["attributes"]["currentRH"] | NAN;
   ultimaLettura = millis();
@@ -570,11 +619,34 @@ void applica(StatoStufa nuovo) {
 // ---------------------------------------------------------------- LOGICA
 void tgAvvisa(const String &testo);
 bool inSicura = false;   // per avvisare su Telegram quando si entra/esce
+void richiediRiavvio();
+String riavvioCausa;              // causa di un riavvio deciso dal firmware (letta all'avvio)
+int dgTentativo = 0;              // tentativi falliti di fila nella lettura in corso
+unsigned long dgRiprovaAlle = 0;  // se != 0: millis() del prossimo tentativo
+unsigned long dgPausaSecondarie = 0;  // millis() dell'ultima lettura persa (0 = nessuna)
 
 void ciclo() {
   if (token.isEmpty()) return;
   if ((nSens == 0 || sensorId.isEmpty()) && !trovaSensore()) return;
   bool ok = leggiTemperatura();
+  // una lettura fallita non cambia nulla: riprova dopo 4 s, fino a 3 tentativi; intanto vale l'ultimo valore
+  if (ok) dgTentativo = 0;
+  else {
+    tgReset();   // libera la memoria della connessione Telegram (si ricollega da sola) per il prossimo tentativo
+    if (++dgTentativo < 3) dgRiprovaAlle = millis() + 4000UL;
+    else {
+      dgTentativo = 0; dgAzzeraSeNuovoGiorno(); dgPerseOggi++;
+      dgPausaSecondarie = millis();   // per 5 minuti niente ntfy/controllo versione: memoria al termometro
+      // ultima difesa: se da 10 minuti nessuna lettura riesce per mancanza di memoria (l'hub risponde ma l'ESP32
+      // non riesce ad aprire la connessione), riavvio controllato: i dati sono salvati e torna tutto in ~15 s.
+      // Al massimo un riavvio ogni 30 minuti (conta il tempo dall'avvio).
+      if (millis() - dgUltimoOk > 10 * 60000UL && millis() > 30 * 60000UL && dgUltimoErr.indexOf("Memory allocation") >= 0) {
+        Serial.println("[DG] memoria bloccata: riavvio controllato");
+        prefs.putString("rRiav", "memoria bloccata per il DIRIGERA");
+        richiediRiavvio();
+      }
+    }
+  }
   aggiornaAnticipo();
 
   if (!attivo) return;
@@ -724,8 +796,10 @@ String testoStato() {
   String s = "Stanza: " + (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) + " °C";
   if (!isnan(umidita)) s += ", umidità " + String(umidita, 0) + "%";
   s += "\nTermometro: " + sensorName;
+  if (stufaSpenta) s += "\nSTUFA SPENTA (solo antigelo " + String(antigelo, 1) + " °C). Per riaccenderla scrivi: accendi";
   s += "\nModalità: " + String(nomeModo(modo)) + " " + String(tempModo(modo), 1) + " °C";
   if (sostituisci) s += " (sostituita fino al prossimo cambio)";
+  if (stufaSpenta) s += " (non usata: stufa spenta)";
   s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + (presenzaOn ? "" : " (automatica spenta)");
   if (fuoriAttivo()) s += ": Assente " + String(tAssente, 1) + " °C finché non torni";
   if (inVacanza()) s += "\nVacanza fino al " + dataIt(vacanzaFino) + " compreso: antigelo " + String(antigelo, 1) + " °C";
@@ -751,6 +825,7 @@ const char *TG_AIUTO =
   "Stato - temperatura e modalità\n"
   "Comfort / Sonno / Assente - sostituisci fino al prossimo cambio di fascia\n"
   "Programma - torna a seguire il programma\n"
+  "Spegni / Accendi - spegne la stufa finché non la riaccendi (resta l'antigelo) / la riaccende sul programma\n"
   "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
   "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
@@ -875,6 +950,21 @@ String cmdPresenza(String v) {
   return esito(true, r);
 }
 
+// Spegne (true) o riaccende (false) la stufa. Riaccesa torna al programma.
+String cmdSpenta(bool spegni) {
+  bool cambia = spegni != stufaSpenta;
+  stufaSpenta = spegni;
+  if (cambia) prefs.putBool("spenta", spegni);
+  if (spegni) impostaSost(0);
+  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;   // applica e ripubblica subito
+  if (spegni)
+    return esito(true, String(cambia ? "Stufa spenta" : "Stufa già spenta") + ": resta spenta finché non la riaccendi (scrivi accendi). "
+                       "Protezione antigelo attiva: scalda solo se la stanza scende sotto " + String(antigelo, 1) + " °C.");
+  char m = modoAttuale();
+  return esito(true, String(cambia ? "Stufa riaccesa" : "Stufa già accesa") + ": segue il programma, ora " + nomeModo(m) + " " +
+                     String(tempModo(m), 1) + " °C.");
+}
+
 String cmdPresenzaOn(String v) {
   v.trim(); v.toLowerCase();
   if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
@@ -904,7 +994,12 @@ String eseguiComando(String testo) {
   char lettera = parola == "comfort" ? 'C' : parola == "sonno" ? 'S' : parola == "assente" ? 'A' : 0;
   if (parola == "start" || parola == "stato") {
     return testoStato();
+  } else if (parola == "spegni" || parola == "spento" || parola == "spenta") {
+    return cmdSpenta(true);
+  } else if (parola == "accendi" || parola == "acceso" || parola == "accesa") {
+    return cmdSpenta(false);
   } else if (lettera && valore.isEmpty()) {
+    if (stufaSpenta) { stufaSpenta = false; prefs.putBool("spenta", false); mqPresenzaCambiata = true; }   // un modo la riaccende
     impostaSost(lettera); ultimoPoll = 0;
     String pc = prossimoCambio();
     return String(nomeModo(lettera)) + " " + String(tempModo(lettera), 1) + " °C fino al prossimo cambio di fascia" +
@@ -918,6 +1013,7 @@ String eseguiComando(String testo) {
     ultimoPoll = 0;
     return String(nomeModo(lettera)) + " impostato a " + String(v, 1) + " °C.";
   } else if (parola == "programma") {
+    if (stufaSpenta) return cmdSpenta(false);
     impostaSost(0); ultimoPoll = 0;
     char m = modoAttuale();
     return "Segue il programma: ora " + String(nomeModo(m)) + " " + String(tempModo(m), 1) + " °C.";
@@ -1262,13 +1358,15 @@ void mqPubblicaSeServe() {
   JsonDocument d;
   if (sTemp.length()) d["temperatura"] = serialized(sTemp);
   if (sUmid.length()) d["umidita"] = serialized(sUmid);
-  const char *sModo = fuoriAttivo() ? "Assente (fuori casa)" : nomeModo(modo);
+  const char *sModo = stufaSpenta ? "Spenta" : fuoriAttivo() ? "Assente (fuori casa)" : nomeModo(modo);
+  const char *sStufa = stufaSpenta ? "spenta" : stufaBreve();
   d["modo"] = sModo;
+  d["spenta"] = stufaSpenta ? 1 : 0;
   d["presenza"] = fuoriCasa ? "fuori" : "casa";
   d["presenza_on"] = presenzaOn ? "on" : "off";
   d["fuori_casa"] = fuoriAttivo() ? 1 : 0;
   d["obiettivo"] = serialized(sObiettivo);
-  d["stufa"] = stufaBreve();
+  d["stufa"] = sStufa;
   d["sostituita"] = sostituisci ? 1 : 0;
   d["comfort"] = serialized(sComfort);
   d["sonno"] = serialized(sSonno);
@@ -1303,7 +1401,8 @@ void mqPubblicaSeServe() {
   pub("presenza", fuoriCasa ? "fuori" : "casa");
   pub("presenza_on", presenzaOn ? "on" : "off");
   pub("obiettivo", sObiettivo);
-  pub("stufa", stufaBreve());
+  pub("stufa", sStufa);
+  pub("spenta", stufaSpenta ? "1" : "0");
   pub("sostituita", sostituisci ? "1" : "0");
   pub("comfort", sComfort);
   pub("sonno", sSonno);
@@ -1363,7 +1462,9 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/modo") {
     String m = normalizzaComando(v);
     if (m == "comfort" || m == "sonno" || m == "assente" || m == "programma") risposta = eseguiComando(m);
-    else risposta = "Modo non valido: usa comfort, sonno, assente o programma.";
+    else if (m == "spento" || m == "spenta" || m == "off") risposta = cmdSpenta(true);
+    else if (m == "acceso" || m == "accesa" || m == "on") risposta = cmdSpenta(false);
+    else risposta = "Modo non valido: usa comfort, sonno, assente, programma o spento.";
   }
   else if (t == "set/comfort" || t == "set/sonno" || t == "set/assente") risposta = eseguiComando(t.substring(4) + " " + v);
   else if (t == "set/auto") {
@@ -1571,7 +1672,7 @@ void campiona() {
   letture[lettureIdx] = fresca ? tempStanza : NAN;
   if (finestraAttiva && (millis() - finestraInizio >= FINESTRA_MS || !finestraOn || !attivo || inSicura))
     finestraFine(millis() - finestraInizio >= FINESTRA_MS ? "20 minuti passati" : "disattivata");
-  if (!finestraAttiva && finestraOn && attivo && !inSicura && fresca) {
+  if (!finestraAttiva && finestraOn && attivo && !stufaSpenta && !inSicura && fresca) {
     float massimo = NAN;
     for (int i = 0; i < 11; i++)
       if (i != lettureIdx && !isnan(letture[i]) && (isnan(massimo) || letture[i] > massimo)) massimo = letture[i];
@@ -1657,8 +1758,12 @@ void campiona() {
   }
   // se il controllo automatico e' acceso ed e' gia' partito l'avviso della modalita' sicura, non lo ripete
   if (!token.isEmpty()) {
-    if (!dgAvvisato && !(attivo && inSicura) && millis() - dgUltimoOk > 10 * 60000UL) {
+    // avviso solo dopo 10 minuti di fila senza nessuna lettura riuscita, e al massimo uno all'ora
+    static unsigned long dgUltimoAvviso = 0;
+    if (!dgAvvisato && !(attivo && inSicura) && millis() - dgUltimoOk > 10 * 60000UL &&
+        (dgUltimoAvviso == 0 || millis() - dgUltimoAvviso > 3600000UL)) {
       dgAvvisato = true;
+      dgUltimoAvviso = millis();
       tgAvvisa("Attenzione: l'hub DIRIGERA (termometro) non risponde da più di 10 minuti.");
     } else if (dgAvvisato && millis() - dgUltimoOk < 120000UL) {
       dgAvvisato = false;
@@ -1720,7 +1825,12 @@ void diagJson(JsonDocument &d) {
   d["heap_min"] = ESP.getMinFreeHeap();
   d["reset"] = motivoReset();
   d["mill_ok"] = millOk();
+  d["heap_max_block"] = ESP.getMaxAllocHeap();
   d["dirigera_ok"] = dirigeraOk();
+  dgAzzeraSeNuovoGiorno();
+  d["dirigera_err_oggi"] = dgErrOggi;
+  d["dirigera_perse_oggi"] = dgPerseOggi;
+  d["dirigera_ultimo_err"] = dgUltimoErr;
   d["presenza"] = fuoriCasa ? "fuori" : "casa";
   d["presenza_link"] = ntfyStato;
   d["mqtt_reconnects"] = mqRiconnessioni;
@@ -1737,11 +1847,15 @@ String testoDiagnostica() {
   String s = "Diagnostica ESP32\nFirmware: " FW_VERSION;
   s += "\nIP: " + WiFi.localIP().toString() + ", segnale Wi-Fi " + String(WiFi.RSSI()) + " dBm";
   s += "\nAcceso da: " + durataTesto(millis() / 1000UL);
-  s += "\nMemoria libera: " + String(ESP.getFreeHeap()) + " byte (minimo " + String(ESP.getMinFreeHeap()) + ")";
+  s += "\nMemoria libera: " + String(ESP.getFreeHeap()) + " byte (minimo " + String(ESP.getMinFreeHeap()) +
+       ", blocco più grande " + String(ESP.getMaxAllocHeap()) + ")";
   s += "\nUltimo riavvio: " + String(motivoReset());
   s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta");
   s += "\nStufa Mill: " + String(millOk() ? "ok" : "non risponde");
   s += "\nDIRIGERA: " + String(dirigeraOk() ? "ok" : "non risponde");
+  dgAzzeraSeNuovoGiorno();
+  s += "\nDIRIGERA oggi: " + String(dgErrOggi) + " tentativi falliti, " + String(dgPerseOggi) + " letture perse (dopo 3 tentativi)";
+  if (dgUltimoErr.length()) s += "\nUltimo errore DIRIGERA: " + dgUltimoErr;
   s += "\nMQTT: " + String(!mqAbilitato() ? "non configurato" : mqtt.connected() ? "collegato" : "non collegato") +
        ", riconnessioni " + String(mqRiconnessioni);
   s += "\nUltimo errore: " + (ultimoErrore.length() ? ultimoErroreTesto() + " (" + durataTesto(ultimoErroreEta()) + " fa)" : String("nessuno"));
@@ -2047,10 +2161,13 @@ void ntfyPoll() {
   if (!oraLocale(t)) return;   // serve l'ora esatta per il certificato
   ntfyUltimoPoll = millis();
   String since = ntfyPrimo || ntfyUltimoId.isEmpty() ? String("5m") : ntfyUltimoId;
-  WiFiClientSecure &c = ntfyClient;
-  HTTPClient &http = ntfyHttp;
-  static bool caImpostata = false;
-  if (!caImpostata) { c.setCACert(CA_NTFY); c.setHandshakeTimeout(15); caImpostata = true; }
+  // client nuovo a ogni controllo: un client riusato dopo un errore TLS puo' restare bloccato
+  // ("Memory allocation failed" per sempre); a fine funzione viene distrutto e la memoria liberata
+  if (ESP.getMaxAllocHeap() < 60000) tgReset();   // memoria per l'handshake; Telegram si ricollega da solo
+  WiFiClientSecure c;
+  HTTPClient http;
+  c.setCACert(CA_NTFY);
+  c.setHandshakeTimeout(15);
   http.setReuse(false);
   http.setConnectTimeout(5000);
   http.setTimeout(5000);
@@ -2072,7 +2189,7 @@ void ntfyPoll() {
     return;
   }
   String corpo = http.getString();
-  ntfyChiudi();
+  http.end(); c.stop();
   ntfyPrimo = false;
   ntfyStato = "ok (" + String(ntfyMs) + " ms)";
   // una riga JSON per messaggio, in ordine: conta solo l'ultimo
@@ -2226,6 +2343,7 @@ void paginaHome() {
     h += "<div class='top'><div class='n'>Stanza da letto</div><div class='t'>" +
          (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) + "&deg;</div><div class='u'>";
     h += isnan(umidita) ? String("&nbsp;") : "Umidit&agrave; " + String(umidita, 0) + "%";
+    if (stufaSpenta) { cls = "sicura"; testoPill = "Stufa spenta"; }
     h += String("</div><span class='pl ") + cls + "'>" + testoPill + "</span>";
     struct tm ora;
     String pc = prossimoCambio();
@@ -2233,6 +2351,9 @@ void paginaHome() {
                                                 : String("Ora non ancora sincronizzata")) +
          " &middot; " + nomeModo(modo) + " " + String(tempModo(modo), 1) + "&deg;" +
          (sostituisci ? " (sostituita)" : "") + (pc.length() ? "<br>Prossimo cambio: " + pc : String());
+    if (stufaSpenta)
+      h += "<br><b>Stufa spenta</b>: solo antigelo " + String(antigelo, 1) + "&deg;"
+           "<form method='post' action='/sost' style='margin-top:8px'><button name='m' value=''>Accendi</button></form>";
     if (fuoriAttivo()) h += "<br><b>Fuori casa</b>: Assente " + String(tAssente, 1) + "&deg; finch&eacute; non torni";
     if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
     if (anticipoInCorso)
@@ -2297,9 +2418,10 @@ void paginaHome() {
 
     // sostituisci
     h += "<form method='post' action='/sost' class='c'><h3>Sostituisci fino al prossimo cambio</h3><div class='r'><select name='m'>";
-    h += String("<option value=''") + (sostituisci ? "" : " selected") + ">Segui il programma</option>";
+    h += String("<option value=''") + (sostituisci || stufaSpenta ? "" : " selected") + ">Segui il programma</option>";
     for (char l : lettere)
-      h += String("<option value='") + l + "'" + (sostituisci == l ? " selected" : "") + ">" + nomeModo(l) + "</option>";
+      h += String("<option value='") + l + "'" + (sostituisci == l && !stufaSpenta ? " selected" : "") + ">" + nomeModo(l) + "</option>";
+    h += String("<option value='X'") + (stufaSpenta ? " selected" : "") + ">Spenta (finch&eacute; non la riaccendi)</option>";
     h += "</select><button>Applica</button></div></form>";
     svuota(false);
 
@@ -2396,7 +2518,11 @@ void setupWeb() {
   });
   server.on("/sost", HTTP_POST, []() {
     String m = server.arg("m");
-    impostaSost(m.length() == 1 ? m[0] : 0);
+    if (m == "X") cmdSpenta(true);
+    else {
+      if (stufaSpenta) cmdSpenta(false);
+      impostaSost(m.length() == 1 ? m[0] : 0);
+    }
     ultimoPoll = 0;
     redirectHome();
   });
@@ -2518,6 +2644,7 @@ void setup() {
   prezzo = prefs.getFloat("prezzo", 0.33);
   allarmeMin = prefs.getFloat("allMin", 15.0);
   ntfySetup();
+  stufaSpenta = prefs.getBool("spenta", false);
   fuoriCasa = prefs.getBool("fuori", false);
   presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
@@ -2533,8 +2660,8 @@ void setup() {
   Serial.printf("Avvio: firmware %s, motivo del reset = %s, segreti %s\n", FW_VERSION, motivoReset(),
                 segretiMigrati ? "salvati in memoria da config.h" : "gia' in memoria");
 
-  dgClient.setInsecure();             // l'hub usa un certificato autofirmato
-  dgClient.setHandshakeTimeout(8);    // secondi
+  dgRicrea();                         // client TLS dell'hub
+  if (prefs.isKey("rRiav")) { riavvioCausa = prefs.getString("rRiav", ""); prefs.remove("rRiav"); }
   tgClient.setInsecure();
   tgClient.setHandshakeTimeout(8);
 
@@ -2562,8 +2689,16 @@ void loop() {
   if (WiFi.status() != WL_CONNECTED) { mqDisconnessoDa = 0; WiFi.reconnect(); delay(1000); return; }
   if (ultimoPoll == 0 || millis() - ultimoPoll > POLL_SECONDI * 1000UL) {
     ultimoPoll = millis();
+    dgRiprovaAlle = 0; dgTentativo = 0;
     ciclo();
+  } else if (dgRiprovaAlle && (long)(millis() - dgRiprovaAlle) >= 0) {
+    dgRiprovaAlle = 0;
+    ciclo();   // nuovo tentativo di lettura del termometro
   }
+  // le operazioni meno importanti (ntfy, controllo versione) aspettano se c'e' una lettura da ripetere
+  // o se la memoria e' troppo frammentata: il termometro ha la precedenza
+  if (dgPausaSecondarie && millis() - dgPausaSecondarie > 300000UL) dgPausaSecondarie = 0;
+  bool secondarieOk = !riavvioAlle && !aggDaFare && !dgRiprovaAlle && !dgPausaSecondarie && ESP.getMaxAllocHeap() >= 40000;
   if (ultimoMinuto == 0 || millis() - ultimoMinuto >= 60000UL) {
     ultimoMinuto = millis();
     campiona();
@@ -2575,12 +2710,13 @@ void loop() {
     struct tm t;
     if (!avvioAvvisato && tgPronto && tgOwner.length() && oraLocale(t)) {
       avvioTentativi++;
-      if (tgInvia(tgOwner, String("ESP32 stufa riavviato\nMotivo: ") + motivoReset() + "\nFirmware: " FW_VERSION) || avvioTentativi >= 5)
+      if (tgInvia(tgOwner, String("ESP32 stufa riavviato\nMotivo: ") + (riavvioCausa.length() ? riavvioCausa : String(motivoReset())) +
+                               "\nFirmware: " FW_VERSION) || avvioTentativi >= 5)
         avvioAvvisato = true;
     }
   }
   mqLoop();
-  if (!riavvioAlle && !aggDaFare) ntfyPoll();
+  if (secondarieOk) ntfyPoll();
   aggLoop();
-  if (!riavvioAlle && !aggDaFare) aggControllaLoop();
+  if (secondarieOk) aggControllaLoop();
 }
