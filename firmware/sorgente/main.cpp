@@ -25,6 +25,7 @@
 #include "mbedtls/md.h"
 #include "esp_random.h"
 #include "esp_system.h"
+#include "esp_task_wdt.h"
 #include <Update.h>
 // Build pubblica (firmware su GitHub): config senza segreti, che vengono letti dalla memoria dell'ESP32
 #ifdef BUILD_PUBBLICA
@@ -37,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.10-r7"
+#define FW_VERSION "2026.12.13-r9"
 
 WebServer server(80);
 Preferences prefs;
@@ -100,6 +101,10 @@ bool limiteOn = true;           // funzione attiva (salvato)
 int sogliaW = 3200, rientroW = 2800;   // salvati
 bool inPausaLimite = false;     // pausa in corso per potenza
 bool pausaLimiteAttiva() { return inPausaLimite && limiteOn; }
+bool limRidottaOn = false;      // potenza della Mill ridotta per il limite
+const int LIM_RIDOTTA = 50;     // potenza ridotta (%)
+bool limiteLivello(int liv);
+extern bool mqPresenzaCambiata;
 String testoCasa();
 int sostFascia = -1;
 
@@ -364,6 +369,10 @@ float potenzaMill = 0;         // current_power (W)
 int segnaleMill = -1;          // control_signal (%), -1 se manca
 bool millAccesa = false;       // switched_on
 float potenzaUtile = 0;        // potenza contata in questo momento (W)
+float millTemp = NAN;          // temperatura misurata dalla Mill (termometro di riserva)
+unsigned long millTempMs = 0;
+bool tempRiserva = false;      // true se il controllo usa la temperatura della Mill
+float spInviato = NAN;         // ultimo obiettivo inviato alla Mill
 unsigned long millUltimoOk = 0, millUltimaMisura = 0, dgUltimoOk = 0;
 double whOggi = 0, whIeri = 0;
 long eGiorno = 0;              // giorno a cui si riferisce whOggi
@@ -592,11 +601,14 @@ bool millLeggiStato() {
   filtro["current_power"] = true;
   filtro["control_signal"] = true;
   filtro["switched_on"] = true;
+  filtro["ambient_temperature"] = true;
   JsonDocument doc;
   if (deserializeJson(doc, risposta, DeserializationOption::Filter(filtro))) { segnalaErrore("Mill", "control-status non valido", true); return false; }
   potenzaMill = doc["current_power"] | 0.0f;
   segnaleMill = doc["control_signal"].isNull() ? -1 : doc["control_signal"].as<int>();
   millAccesa = doc["switched_on"] | false;
+  float ta = doc["ambient_temperature"] | NAN;   // gia' corretta dalla calibrazione della Mill
+  if (!isnan(ta) && ta > -20 && ta < 50) { millTemp = ta; millTempMs = millis(); }
   millUltimoOk = millis();
   erroreRisolto("Mill");
   return true;
@@ -605,6 +617,59 @@ bool millLeggiStato() {
 bool millImposta(float sp) {
   if (!millPost("/operation-mode", "{\"mode\":\"Control individually\"}")) return false;
   return millPost("/set-temperature", "{\"type\":\"Normal\",\"value\":" + String(sp, 1) + "}");
+}
+
+// GET di una pagina piccola della Mill dentro un buffer fisso (niente String grandi)
+bool millGet(const char *path, JsonDocument &doc) {
+  HTTPClient http;
+  http.setConnectTimeout(3000);
+  http.setTimeout(4000);
+  char url[64];
+  snprintf(url, sizeof(url), "http://%s%s", MILL_IP, path);
+  http.begin(url);
+  int rc = http.GET();
+  bool ok = rc == 200 && !deserializeJson(doc, http.getStream());
+  http.end();
+  return ok;
+}
+
+// Funzioni extra della Mill: potenza massima (%), blocco bambini, finestra aperta interna
+int potNormale = 90;        // potenza massima "normale" della Mill (%), salvata
+int millPotPct = -1;        // potenza massima impostata ora sulla Mill (%)
+int millBlocco = -1;        // blocco bambini: 1/0, -1 = non ancora letto
+bool millConfigOk = false;  // configurazione iniziale letta
+
+bool millPotenza(int pct) {
+  char b[40]; snprintf(b, sizeof(b), "{\"limited_heating_power\":%d}", pct);
+  if (!millPost("/limited-heating-power", b)) return false;
+  millPotPct = pct; return true;
+}
+bool millImpostaBlocco(bool on) {
+  if (!millPost("/child-lock", on ? "{\"value\":true}" : "{\"value\":false}")) return false;
+  millBlocco = on ? 1 : 0; return true;
+}
+// All'avvio (e finche' non riesce): legge potenza massima e blocco, spegne la finestra aperta interna della Mill
+// (la rileva gia' l'ESP32 con il termometro della stanza: due rilevamenti farebbero pause doppie).
+bool limRidotta();
+void millConfigura() {
+  if (millConfigOk) return;
+  JsonDocument d;
+  if (!millGet("/limited-heating-power", d)) return;
+  int p = d["limited_heating_power"] | -1;
+  if (p < 10 || p > 100) return;
+  millPotPct = p;
+  if (!prefs.isKey("potNorm")) { potNormale = p; prefs.putInt("potNorm", p); }
+  else if (p != potNormale && !limRidotta()) millPotenza(potNormale);   // es. riavvio durante una riduzione
+  d.clear();
+  if (millGet("/child-lock", d)) millBlocco = (d["value"] | false) ? 1 : 0;
+  d.clear();
+  if (millGet("/open-window", d) && (d["enabled"] | false)) {
+    d.remove("status"); d.remove("active_now");
+    d["enabled"] = false;
+    String b; serializeJson(d, b);
+    if (millPost("/open-window", b)) Serial.println("[MILL] finestra aperta interna disattivata");
+  }
+  millConfigOk = true;
 }
 
 // Stima della velocita' di riscaldamento: un riscaldamento continuo di almeno 20 minuti finito perche'
@@ -626,11 +691,22 @@ void cambioStato(StatoStufa da, StatoStufa a) {
 
 void applica(StatoStufa nuovo) {
   // Invia solo se cambia lo stato, oppure ogni 10 minuti per sicurezza
-  if (nuovo == stato && millis() - ultimoInvioMill < 600000UL) return;
-  float sp = nuovo == RISCALDA ? MILL_SP_RISCALDA : (nuovo == RIPOSO || nuovo == FINESTRA) ? MILL_SP_RIPOSO : obiettivo();
+  float sp = (nuovo == RIPOSO || nuovo == FINESTRA) ? MILL_SP_RIPOSO : obiettivo();
+  if (nuovo == RISCALDA) {
+    // per scaldare non si manda piu' 30 °C ma l'obiettivo + 2 °C (piu' l'eventuale differenza tra il sensore della
+    // Mill e il termometro della stanza, al massimo +5 °C e mai oltre 26 °C): se l'ESP32 si fermasse mentre scalda,
+    // la Mill con il suo regolatore si fermerebbe da sola poco sopra l'obiettivo.
+    float ob = sp, diff = 0;
+    if (!tempRiserva && !isnan(millTemp) && !isnan(tempStanza) && millis() - millTempMs < 180000UL) diff = millTemp - tempStanza;
+    sp = ob + 2.0f + (diff > 0 ? diff : 0);
+    sp = min(sp, min(ob + 5.0f, 26.0f));
+    sp = roundf(sp * 2) / 2;   // passi di mezzo grado: meno invii
+  }
+  bool spCambiato = isnan(spInviato) || fabsf(sp - spInviato) >= 0.5f;
+  if (nuovo == stato && !spCambiato && millis() - ultimoInvioMill < 600000UL) return;
   if (millImposta(sp)) {
     if (nuovo != stato) cambioStato(stato, nuovo);
-    stato = nuovo; ultimoInvioMill = millis();
+    stato = nuovo; ultimoInvioMill = millis(); spInviato = sp;
   }
 }
 
@@ -668,20 +744,33 @@ void ciclo() {
   aggiornaAnticipo();
 
   if (!attivo) return;
-  bool sensoreScaduto = ultimaLettura == 0 || millis() - ultimaLettura > TIMEOUT_SENSORE_MIN * 60000UL;
+  // termometro della stanza assente da 5 minuti: si usa la temperatura della Mill (riserva);
+  // se manca anche quella, modalita' sicura (la Mill si regola da sola sull'obiettivo)
+  bool tAssente5 = ultimaLettura == 0 ? millis() > 300000UL : millis() - ultimaLettura > 300000UL;
+  bool millTempOk = !isnan(millTemp) && millTempMs && millis() - millTempMs < 180000UL;
+  bool riserva = tAssente5 && millTempOk;
+  bool sensoreScaduto = !riserva && (ultimaLettura == 0 || millis() - ultimaLettura > TIMEOUT_SENSORE_MIN * 60000UL);
+  if (riserva != tempRiserva) {
+    tempRiserva = riserva;
+    tgAvvisa(riserva ? "Termometro della stanza non raggiungibile: uso la temperatura misurata dalla stufa Mill (" + String(millTemp, 1) +
+                           " °C) finché non torna."
+                     : String("Termometro della stanza di nuovo raggiungibile: torno a usarlo."));
+    mqPresenzaCambiata = true;
+  }
   if (sensoreScaduto != inSicura) {
     inSicura = sensoreScaduto;
     tgAvvisa(inSicura ? "Attenzione: termometro non raggiungibile. La stufa passa in modalità sicura e si regola da sola a " +
                             String(obiettivo(), 1) + " °C."
-                      : "Termometro di nuovo raggiungibile (" + String(tempStanza, 1) + " °C): controllo normale ripristinato.");
+                      : "Controllo normale ripristinato.");
   }
   if (sensoreScaduto) { applica(SICURA); return; }   // la stufa si regola da sola (ha la precedenza)
   if (finestraAttiva) { applica(FINESTRA); return; } // finestra aperta: pausa
-  if (!ok) return;
+  if (!ok && !riserva) return;
 
   float ob = obiettivo();
-  if (tempStanza < ob - ISTERESI_BASSA) applica(RISCALDA);
-  else if (tempStanza > ob + ISTERESI_ALTA) applica(RIPOSO);
+  float t = riserva ? millTemp : tempStanza;
+  if (t < ob - ISTERESI_BASSA) applica(RISCALDA);
+  else if (t > ob + ISTERESI_ALTA) applica(RIPOSO);
   else if (stato == SCONOSCIUTO || stato == SICURA || stato == FINESTRA) applica(RIPOSO);
   else applica(stato);   // dentro la fascia: mantiene lo stato
 }
@@ -846,7 +935,8 @@ const char *TG_AIUTO =
   "Programma - torna a seguire il programma\n"
   "Spegni / Accendi - spegne la stufa finché non la riaccendi (resta l'antigelo) / la riaccende sul programma\n"
   "Limite - potenza della casa e stato del limite; Limite on/off - attiva o spegne la pausa per potenza\n"
-  "Soglia 3200 / Rientro 2800 - watt della casa oltre cui la stufa va in pausa / sotto cui riparte\n"
+  "Soglia 3200 / Rientro 2800 - watt della casa oltre cui la stufa si riduce (poi pausa) / sotto cui riparte\n"
+  "Blocco on/off - blocco bambini dei tasti della stufa; Potenza 90 - potenza massima normale della stufa (%)\n"
   "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
   "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
@@ -873,6 +963,10 @@ String cmdVersione();
 String cmdRiavvia();
 String testoPresenzaLink(bool nuovo);
 String testoCasa();
+extern String limDaOra;
+int stufaWOra();
+String cmdBlocco(String v);
+String cmdPotenzaMax(const String &v);
 String cmdLimiteOn(String v);
 String cmdSoglia(const String &v, bool rientro);
 String limiteJson();
@@ -1022,6 +1116,10 @@ String eseguiComando(String testo) {
   char lettera = parola == "comfort" ? 'C' : parola == "sonno" ? 'S' : parola == "assente" ? 'A' : 0;
   if (parola == "start" || parola == "stato") {
     return testoStato();
+  } else if (parola == "blocco") {
+    return cmdBlocco(valore);
+  } else if (parola == "potenza" && valore.length()) {
+    return cmdPotenzaMax(valore);
   } else if (parola == "limite") {
     return valore.isEmpty() ? testoCasa() : cmdLimiteOn(valore);
   } else if (parola == "soglia" && valore.length()) {
@@ -1418,9 +1516,13 @@ void mqPubblicaSeServe() {
   d["finestra"] = finestraAttiva ? 1 : 0;
   d["allarme_min"] = serialized(sAllarme);
   d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
+  d["blocco"] = millBlocco;
+  d["stufa_w"] = stufaWOra();
+  d["fonte_temp"] = tempRiserva ? "mill" : "timmerflotte";
   String firma; serializeJson(d, firma);
   firma += sProg;
-  firma += sLimite;
+  firma += String(limiteOn) + sogliaW + '/' + rientroW + (pausaLimiteAttiva() ? limDaOra : String());   // senza la fonte della misura
+  firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + millBlocco + '/' + tempRiserva + '/' + stufaWOra() / 50;
   firma += sCons;
 
   if (mqPresenzaCambiata) { mqPresenzaCambiata = false; mqForzaPubblica = true; }
@@ -1441,6 +1543,8 @@ void mqPubblicaSeServe() {
   pub("stufa", sStufa);
   pub("spenta", stufaSpenta ? "1" : "0");
   pub("limite", sLimite);
+  if (millBlocco >= 0) pub("blocco", millBlocco ? "1" : "0");
+  pub("stufa_w", String(stufaWOra()));
   pub("sostituita", sostituisci ? "1" : "0");
   pub("comfort", sComfort);
   pub("sonno", sSonno);
@@ -1517,6 +1621,8 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/prezzo") risposta = cmdPrezzo(v);
   else if (t == "set/allarme_min") risposta = cmdAllarme(v);
   else if (t == "set/limite_on") risposta = cmdLimiteOn(v);
+  else if (t == "set/blocco") risposta = cmdBlocco(v);
+  else if (t == "set/potenza_pct") risposta = cmdPotenzaMax(v);
   else if (t == "set/soglia_w") risposta = cmdSoglia(v, false);
   else if (t == "set/rientro_w") risposta = cmdSoglia(v, true);
   else { comandoDaMqtt = false; return; }
@@ -1545,7 +1651,7 @@ void mqSetup() {
   mqClient.setCACert(MQTT_CA);
   mqClient.setHandshakeTimeout(8);
   mqtt.setServer(MQTT_HOST, MQTT_PORT);
-  mqtt.setBufferSize(6144);
+  mqtt.setBufferSize(1536);   // basta per stato (~550 byte) e programma; la storia va a flusso
   mqtt.setKeepAlive(60);
   mqtt.setSocketTimeout(5);
   mqtt.setCallback(mqRicevuto);
@@ -1731,6 +1837,7 @@ void campiona() {
   consumiGiorno();
   settGiorno();
   bool ok = millLeggiStato();
+  if (ok) millConfigura();
   bool inPausa = stato == RIPOSO || stato == FINESTRA;
   float w = 0;
   if (ok && !inPausa)
@@ -1877,6 +1984,9 @@ void diagJson(JsonDocument &d) {
   d["casa_w"] = casaValida() ? casaW : -1;
   d["misuratore"] = tyStato;
   d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
+  d["fonte_temp"] = tempRiserva ? "mill" : "timmerflotte";
+  d["mill_temp"] = isnan(millTemp) ? -99.0f : roundf(millTemp * 10) / 10;
+  d["mill_potenza_pct"] = millPotPct;
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
@@ -2137,6 +2247,7 @@ String aggScarica() {
       if (n == 0) continue;
       if (Update.write(buf, n) != n) { String e = String("scrittura: ") + Update.errorString(); Update.abort(); http.end(); return e; }
       scritti += n;
+      esp_task_wdt_reset();
       ultimo = millis();
     } else {
       if (!s->connected() || millis() - ultimo > 20000UL) break;
@@ -2293,7 +2404,7 @@ WiFiClient tyC;
 int tyFase = 0;                  // 0 scollegato, 1 negoziazione, 2 sessione aperta
 uint8_t tySess[16], tyNonce[16];
 uint32_t tySeq = 1;
-uint8_t tyBuf[1024]; size_t tyLen = 0;
+uint8_t tyBuf[640]; size_t tyLen = 0;   // il pacchetto piu' grande (stato completo) e' ~450 byte
 unsigned long tyUltimoTentativo = 0, tyUltimoInvio = 0, tyUltimoDato = 0, tyFaseDa = 0;
 int casaW = -1;                  // potenza della casa (W), -1 = mai letta
 unsigned long casaMs = 0;        // millis() dell'ultima lettura
@@ -2403,7 +2514,7 @@ void tyRicevi() {
     if (len < 28 || len > sizeof(tyBuf) - 22) { tyChiudi("pacchetto troppo grande"); return; }
     if (tyLen < 22 + len) return;   // pacchetto incompleto: aspetta il resto
     size_t n = len - 28;
-    static uint8_t pt[1024];
+    static uint8_t pt[640];
     const uint8_t *k = tyFase == 2 ? tySess : (const uint8_t *)tyKey.c_str();
     mbedtls_gcm_context g; mbedtls_gcm_init(&g);
     bool ok = mbedtls_gcm_setkey(&g, MBEDTLS_CIPHER_ID_AES, k, 128) == 0 &&
@@ -2471,41 +2582,82 @@ void limiteLoop() {
   if (millis() - ultimo < 1000UL) return;
   ultimo = millis();
   casaAggiorna();
-  if (potenzaMill > 300) stufaWRif = (int)potenzaMill;   // potenza nominale della stufa (dalla Mill)
-  int stufaW = stufaWRif > 0 ? stufaWRif : 1300;
+  // potenza della stufa a piena potenza (W): misurata dalla Mill quando non e' ridotta
+  if (potenzaMill > 300 && !limRidottaOn) stufaWRif = (int)potenzaMill;
+  int stufaW = stufaWRif > 0 ? stufaWRif : 1350;
+  int stufaRid = stufaW * LIM_RIDOTTA / max(potNormale, 10);   // potenza a potenza ridotta
+  bool vaNormale = !casaValida() || !limiteOn;
   // misuratore assente da 2 minuti: funzione sospesa, la stufa continua normalmente (avviso una volta)
-  if (!casaValida()) {
-    if (casaMs && !tyAvvisatoGiu && limiteOn) {
-      tyAvvisatoGiu = true;
-      tgAvvisa("Misuratore di potenza della casa non raggiungibile da 2 minuti: limite sospeso, la stufa funziona normalmente.");
-    }
-    if (inPausaLimite) { inPausaLimite = false; limSopra = 0; limSottoDa = 0; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true; }
+  if (!casaValida() && casaMs && !tyAvvisatoGiu && limiteOn) {
+    tyAvvisatoGiu = true;
+    tgAvvisa("Misuratore di potenza della casa non raggiungibile da 2 minuti: limite sospeso, la stufa funziona normalmente.");
+  }
+  if (casaValida() && tyAvvisatoGiu) { tyAvvisatoGiu = false; if (limiteOn) tgAvvisa("Misuratore di potenza di nuovo raggiungibile: limite attivo."); }
+  if (vaNormale) {
+    if (inPausaLimite || limRidottaOn) limiteLivello(0);
+    sopraDa = 0; limSottoDa = 0;
     return;
   }
-  if (tyAvvisatoGiu) { tyAvvisatoGiu = false; if (limiteOn) tgAvvisa("Misuratore di potenza di nuovo raggiungibile: limite attivo."); }
-  if (!limiteOn) { if (inPausaLimite) { inPausaLimite = false; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true; } return; }
-  if (!inPausaLimite) {
-    // pausa se la casa resta sopra la soglia per almeno 10 secondi di fila
-    if (casaW > sogliaW) { if (!sopraDa) sopraDa = millis(); } else sopraDa = 0;
+  bool sopra = casaW > sogliaW;
+  if (sopra) { if (!sopraDa) sopraDa = millis(); } else sopraDa = 0;
+  if (!limRidottaOn && !inPausaLimite) {
+    // 1) casa sopra la soglia per 10 s: potenza della stufa ridotta
     if (sopraDa && millis() - sopraDa >= 10000UL) {
-      inPausaLimite = true; limDa = millis(); limDaOra = oraAdesso(); limSottoDa = 0; sopraDa = 0;
-      ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
-      Serial.printf("[LIMITE] casa %d W > %d: pausa\n", casaW, sogliaW);
-      if (!stufaSpenta && attivo) tgAvvisa("Casa a " + String(casaW) + " W (limite " + String(sogliaW) + " W): stufa in pausa.");
+      if (limiteLivello(1)) {
+        sopraDa = 0;
+        if (!stufaSpenta && attivo)
+          tgAvvisa("Casa a " + String(casaW) + " W (limite " + String(sogliaW) + " W): stufa ridotta al " + String(LIM_RIDOTTA) + " %.");
+      }
     }
-  } else {
-    // rientro: casa + stufa sotto il rientro per 2 minuti di fila, e pausa di almeno 3 minuti.
-    // Se la stufa sta gia' assorbendo (es. antigelo) la sua potenza e' gia' nella misura della casa.
-    int stima = casaW + (potenzaUtile > 100 ? 0 : stufaW);
-    if (stima < rientroW) { if (!limSottoDa) limSottoDa = millis(); }
-    else limSottoDa = 0;
-    if (limSottoDa && millis() - limSottoDa >= 120000UL && millis() - limDa >= 180000UL) {
-      inPausaLimite = false; limSottoDa = 0; ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
-      Serial.printf("[LIMITE] rientro: casa %d W + stufa %d W < %d\n", casaW, stufaW, rientroW);
-      if (!stufaSpenta && attivo) tgAvvisa("Consumi rientrati (casa " + String(casaW) + " W): stufa ripartita.");
+    return;
+  }
+  if (limRidottaOn && !inPausaLimite) {
+    // 2) ancora sopra la soglia per 60 s con la potenza ridotta: pausa completa
+    if (sopraDa && millis() - sopraDa >= 60000UL && millis() - limDa >= 60000UL) {
+      limiteLivello(2); sopraDa = 0;
+      if (!stufaSpenta && attivo) tgAvvisa("Casa ancora a " + String(casaW) + " W anche con la stufa ridotta: stufa in pausa.");
+      return;
     }
+    // rientro alla potenza normale: casa + la potenza che la stufa aggiungerebbe sotto il rientro per 2 minuti
+    int extra = potenzaUtile > 100 ? max(stufaW - (int)potenzaMill, 0) : stufaW;
+    if (!sopra && casaW + extra < rientroW) { if (!limSottoDa) limSottoDa = millis(); } else limSottoDa = 0;
+    if (limSottoDa && millis() - limSottoDa >= 120000UL) {
+      limiteLivello(0);
+      if (!stufaSpenta && attivo) tgAvvisa("Consumi rientrati (casa " + String(casaW) + " W): stufa di nuovo a piena potenza.");
+    }
+    return;
+  }
+  // 3) in pausa: rientro (a potenza ridotta) quando casa + stufa ridotta resta sotto il rientro per 2 minuti,
+  //    dopo almeno 3 minuti di pausa. Se la stufa sta gia' assorbendo (antigelo) e' gia' nella misura della casa.
+  int stima = casaW + (potenzaUtile > 100 ? 0 : stufaRid);
+  if (stima < rientroW) { if (!limSottoDa) limSottoDa = millis(); } else limSottoDa = 0;
+  if (limSottoDa && millis() - limSottoDa >= 120000UL && millis() - limDa >= 180000UL) {
+    limiteLivello(1);
+    if (!stufaSpenta && attivo) tgAvvisa("Consumi in calo (casa " + String(casaW) + " W): stufa ripartita a potenza ridotta.");
   }
 }
+
+// Cambia livello del limite: 0 normale, 1 potenza ridotta, 2 pausa
+bool limiteLivello(int liv) {
+  bool rid = liv >= 1;
+  if (rid != limRidottaOn) {
+    // la riduzione si applica alla Mill; se non riesce si riprova dopo 30 s
+    static unsigned long fallitoAlle = 0;
+    if (fallitoAlle && millis() - fallitoAlle < 30000UL) return false;
+    if (!millPotenza(rid ? LIM_RIDOTTA : potNormale)) { fallitoAlle = millis(); if (!fallitoAlle) fallitoAlle = 1; return false; }
+    fallitoAlle = 0;
+    limRidottaOn = rid;
+  }
+  bool primaPausa = inPausaLimite;
+  inPausaLimite = liv == 2;
+  if (liv > 0 && (liv == 1 && !primaPausa)) { limDa = millis(); limDaOra = oraAdesso(); }
+  if (liv == 2) { limDa = millis(); limDaOra = oraAdesso(); }
+  limSottoDa = 0;
+  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
+  Serial.printf("[LIMITE] livello %d (casa %d W)\n", liv, casaW);
+  return true;
+}
+bool limRidotta() { return limRidottaOn; }
 
 String limiteJson() {
   JsonDocument d;
@@ -2513,7 +2665,10 @@ String limiteJson() {
   d["soglia_w"] = sogliaW;
   d["rientro_w"] = rientroW;
   d["in_pausa"] = pausaLimiteAttiva() ? 1 : 0;
-  d["da"] = pausaLimiteAttiva() ? limDaOra : String();
+  d["stato"] = pausaLimiteAttiva() ? "pausa" : limRidottaOn ? "ridotta" : "normale";
+  d["potenza_pct"] = millPotPct;
+  d["potenza_normale_pct"] = potNormale;
+  d["da"] = (pausaLimiteAttiva() || limRidottaOn) ? limDaOra : String();
   d["misuratore"] = tyStato;
   String s; serializeJson(d, s); return s;
 }
@@ -2524,7 +2679,6 @@ void casaPubblicaSeServe() {
   if (!casaDaPubblicare && millis() - casaPubblicataMs < 30000UL) return;
   casaDaPubblicare = false; casaPubblicataMs = millis(); casaWPubblicata = casaW;
   mqtt.publish(mqTopic("casa_w").c_str(), String(casaW).c_str(), true);
-  mqtt.publish(mqTopic("stufa_w").c_str(), String(lroundf(potenzaUtile)).c_str(), true);
 }
 
 String cmdLimiteOn(String v) {
@@ -2545,11 +2699,39 @@ String cmdSoglia(const String &v, bool rientro) {
   return esito(true, String(rientro ? "Rientro" : "Soglia") + " impostato a " + String(w) + " W.");
 }
 
+// Potenza vera della stufa (W): quella letta dalla Mill, 0 se non sta scaldando
+int stufaWOra() {
+  if (!millOk() || segnaleMill == 0 || (!millAccesa && segnaleMill < 0)) return 0;
+  return lroundf(potenzaMill);
+}
+
+String cmdBlocco(String v) {
+  v.trim(); v.toLowerCase();
+  if (v.isEmpty()) return millBlocco < 0 ? String("Blocco bambini: stato non ancora letto.") : String("Blocco bambini ") + (millBlocco ? "attivo." : "spento.");
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  if (!millImpostaBlocco(v == "on")) return esito(false, "La stufa Mill non risponde: blocco non cambiato.");
+  mqPresenzaCambiata = true;
+  return esito(true, millBlocco ? "Blocco bambini attivo: i tasti della stufa sono bloccati." : "Blocco bambini spento.");
+}
+
+String cmdPotenzaMax(const String &v) {
+  float x;
+  if (!leggiNumero(v, x) || x < 20 || x > 100) return esito(false, "Valore non valido: usa una percentuale tra 20 e 100.");
+  potNormale = lroundf(x); prefs.putInt("potNorm", potNormale);
+  if (!limRidottaOn && !millPotenza(potNormale)) return esito(false, "Salvato, ma la stufa Mill non risponde: lo applico appena possibile.");
+  mqPresenzaCambiata = true;
+  return esito(true, "Potenza massima della stufa: " + String(potNormale) + " %.");
+}
+
 String testoCasa() {
   if (tyId.isEmpty()) return "Misuratore casa: non configurato";
   String s = "Casa: " + (casaValida() ? String(casaW) + " W" : "-- (" + tyStato + ")");
   s += "\nLimite: " + (limiteOn ? String("attivo, pausa sopra ") + sogliaW + " W, rientro sotto " + rientroW + " W" : String("spento"));
   if (pausaLimiteAttiva()) s += "\nSTUFA IN PAUSA PER POTENZA dalle " + limDaOra;
+  else if (limRidottaOn) s += "\nStufa ridotta al " + String(LIM_RIDOTTA) + " % per potenza dalle " + limDaOra;
+  s += "\nStufa: " + String(stufaWOra()) + " W, potenza massima " + String(millPotPct >= 0 ? millPotPct : potNormale) + " %";
+  if (millBlocco == 1) s += ", blocco bambini attivo";
+  if (tempRiserva) s += "\nTermometro di riserva: temperatura della Mill " + String(millTemp, 1) + " °C";
   return s;
 }
 
@@ -2948,6 +3130,7 @@ void otaSetup() {
     if (mqtt.connected()) mqtt.disconnect();
     mqClient.stop(); tgReset(); dgClient.stop(); ntfyChiudi();
   });
+  ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
   ArduinoOTA.onEnd([]() { Serial.println("[OTA] completato, riavvio"); });
   ArduinoOTA.onError([](ota_error_t e) {
     Serial.printf("[OTA] errore %u\n", e);
@@ -2987,6 +3170,7 @@ void setup() {
   limiteOn = prefs.getBool("limOn", true);
   sogliaW = prefs.getInt("limSog", 3200);
   rientroW = prefs.getInt("limRie", 2800);
+  potNormale = prefs.getInt("potNorm", 90);
   fuoriCasa = prefs.getBool("fuori", false);
   presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
@@ -3009,9 +3193,14 @@ void setup() {
 
   WiFi.mode(WIFI_STA);
   WiFi.setHostname("stufa-camera");
+  WiFi.setAutoReconnect(true);
   WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
   Serial.print("Connessione al Wi-Fi");
-  while (WiFi.status() != WL_CONNECTED) { delay(500); Serial.print("."); }
+  // al massimo 3 minuti di attesa, poi riavvio (prima restava qui per sempre)
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500); Serial.print(".");
+    if (millis() > 180000UL) { prefs.putString("rRiav", "Wi-Fi non collegato per 3 minuti dopo l'avvio"); ESP.restart(); }
+  }
   Serial.printf("\nCollegato. Apri http://%s nel browser\n", WiFi.localIP().toString().c_str());
   configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.google.com");
   setupWeb();
@@ -3019,20 +3208,61 @@ void setup() {
   Serial.println(mqAbilitato() ? "MQTT configurato" : "MQTT non configurato (MQTT_HOST vuoto)");
   otaSetup();
   millUltimoOk = dgUltimoOk = millis();
+  // watchdog hardware sul task del loop: se il loop resta fermo 60 s l'ESP32 si riavvia da solo
+  esp_task_wdt_init(60, true);
+  esp_task_wdt_add(NULL);
+}
+
+// ---------------------------------------------------------------- AUTOCONTROLLO
+// Riavvio se il Wi-Fi o l'MQTT restano giu' per piu' di 5 minuti, o se la memoria resta troppo bassa per 2 minuti.
+unsigned long wifiGiuDa = 0, mqGiuDa = 0, memBassaDa = 0;
+void riavvioDiSicurezza(const String &causa) {
+  if (riavvioAlle) return;
+  Serial.println("[SICUREZZA] " + causa);
+  prefs.putString("rRiav", causa);
+  richiediRiavvio();
+}
+void autocontrollo(bool wifiOk) {
+  static unsigned long ultimo = 0;
+  if (millis() - ultimo < 1000UL) return;
+  ultimo = millis();
+  if (!wifiOk) { if (!wifiGiuDa) wifiGiuDa = millis(); } else wifiGiuDa = 0;
+  if (wifiGiuDa && millis() - wifiGiuDa > 300000UL) {
+    // senza rete il riavvio "morbido" non serve: si riavvia subito
+    prefs.putString("rRiav", "Wi-Fi scollegato da oltre 5 minuti");
+    salvaTutto(); delay(200); ESP.restart();
+  }
+  if (wifiOk && mqAbilitato() && !mqtt.connected()) { if (!mqGiuDa) mqGiuDa = millis(); } else mqGiuDa = 0;
+  if (mqGiuDa && millis() - mqGiuDa > 300000UL) riavvioDiSicurezza("MQTT scollegato da oltre 5 minuti (" + mqMotivo + ")");
+  bool bassa = ESP.getFreeHeap() < 35000 || ESP.getMaxAllocHeap() < 20000;
+  if (bassa) { if (!memBassaDa) memBassaDa = millis(); } else memBassaDa = 0;
+  if (memBassaDa && millis() - memBassaDa > 120000UL)
+    riavvioDiSicurezza("memoria troppo bassa (libera " + String(ESP.getFreeHeap() / 1024) + " KB, blocco " +
+                       String(ESP.getMaxAllocHeap() / 1024) + " KB)");
 }
 
 bool avvioAvvisato = false;
 int avvioTentativi = 0;
 
 void loop() {
+  esp_task_wdt_reset();
   server.handleClient();
   if (otaPass.length()) ArduinoOTA.handle();
   riavvioLoop();
-  if (WiFi.status() != WL_CONNECTED) { mqDisconnessoDa = 0; WiFi.reconnect(); delay(1000); return; }
+  bool wifiOk = WiFi.status() == WL_CONNECTED;
+  autocontrollo(wifiOk);
+  if (!wifiOk) {
+    static unsigned long ultimoReconnect = 0;
+    mqDisconnessoDa = 0;
+    if (millis() - ultimoReconnect > 15000UL) { ultimoReconnect = millis(); WiFi.reconnect(); }
+    delay(200);
+    return;
+  }
   if (ultimoPoll == 0 || millis() - ultimoPoll > POLL_SECONDI * 1000UL) {
     ultimoPoll = millis();
     dgRiprovaAlle = 0; dgTentativo = 0;
     ciclo();
+    esp_task_wdt_reset();
   } else if (dgRiprovaAlle && (long)(millis() - dgRiprovaAlle) >= 0) {
     dgRiprovaAlle = 0;
     ciclo();   // nuovo tentativo di lettura del termometro
@@ -3048,6 +3278,7 @@ void loop() {
   if (millis() - ultimoTg > tgIntervallo()) {
     ultimoTg = millis();
     tgPoll();
+    esp_task_wdt_reset();
     // avviso di riavvio, una volta, appena ci sono ora esatta e Telegram (al massimo 5 tentativi)
     struct tm t;
     if (!avvioAvvisato && tgPronto && tgOwner.length() && oraLocale(t)) {
@@ -3058,10 +3289,13 @@ void loop() {
     }
   }
   mqLoop();
+  esp_task_wdt_reset();
   tyLoop();
   limiteLoop();
   casaPubblicaSeServe();
   if (secondarieOk) ntfyPoll();
+  esp_task_wdt_reset();
   aggLoop();
+  esp_task_wdt_reset();
   if (secondarieOk) aggControllaLoop();
 }
