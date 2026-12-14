@@ -38,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.13-r9"
+#define FW_VERSION "2026.12.13-r10"
 
 WebServer server(80);
 Preferences prefs;
@@ -651,6 +651,7 @@ bool millImpostaBlocco(bool on) {
 // All'avvio (e finche' non riesce): legge potenza massima e blocco, spegne la finestra aperta interna della Mill
 // (la rileva gia' l'ESP32 con il termometro della stanza: due rilevamenti farebbero pause doppie).
 bool limRidotta();
+bool millApplicaPotenza();
 void millConfigura() {
   if (millConfigOk) return;
   JsonDocument d;
@@ -659,7 +660,7 @@ void millConfigura() {
   if (p < 10 || p > 100) return;
   millPotPct = p;
   if (!prefs.isKey("potNorm")) { potNormale = p; prefs.putInt("potNorm", p); }
-  else if (p != potNormale && !limRidotta()) millPotenza(potNormale);   // es. riavvio durante una riduzione
+  else millApplicaPotenza();   // es. riavvio durante una riduzione
   d.clear();
   if (millGet("/child-lock", d)) millBlocco = (d["value"] | false) ? 1 : 0;
   d.clear();
@@ -710,6 +711,78 @@ void applica(StatoStufa nuovo) {
   }
 }
 
+// ---------------------------------------------------------------- PID (potenza della Mill dosata sul termometro della stanza)
+// Uscita 0-100 % = Kp*errore + integrale + derivata (sulla misura, ultimi 10 minuti).
+// Sotto il 20 % (o stanza oltre l'obiettivo di 0,5 °C) la stufa va in pausa; altrimenti scalda con la potenza
+// arrotondata al 10 %, cambiata al massimo ogni 3 minuti. Il limite dei consumi fa da tetto (ha la precedenza).
+const float PID_KP = 80.0f;        // % per °C
+const float PID_KI = 80.0f / 1800; // % per °C al secondo (tempo integrale 30 minuti)
+const float PID_KD = 36000.0f;     // % per (°C/s): 0,1 °C in 10 minuti = 6 %
+bool pidOn = true;                 // salvato
+bool pidUsato = false;             // true se il PID sta regolando adesso
+float pidI = 40.0f;                // integrale (parte da una potenza tipica di mantenimento)
+float pidUscita = NAN, pidErr = NAN;
+int pidPct = -1;                   // potenza decisa dal PID: 0 = pausa, 20-100 = scalda, -1 = mai calcolata
+unsigned long pidUltimo = 0, pidCambio = 0;
+float pidT[11]; unsigned long pidTMs[11]; int pidTN = 0;   // misure per la derivata
+
+int potenzaVoluta() {
+  int p = potNormale;
+  if (pidOn && pidUsato && pidPct >= 20) p = min(p, pidPct);
+  if (limRidottaOn) p = min(p, LIM_RIDOTTA);
+  return max(p, 10);
+}
+// Porta la potenza massima della Mill al valore voluto (se e' cambiato). Dopo un errore riprova tra 30 s.
+bool millApplicaPotenza() {
+  int p = potenzaVoluta();
+  if (p == millPotPct) return true;
+  static unsigned long fallitoAlle = 0;
+  if (fallitoAlle && millis() - fallitoAlle < 30000UL) return false;
+  if (!millPotenza(p)) { fallitoAlle = millis(); if (!fallitoAlle) fallitoAlle = 1; return false; }
+  fallitoAlle = 0;
+  Serial.printf("[MILL] potenza massima %d %%\n", p);
+  return true;
+}
+
+void applica(StatoStufa nuovo);
+void pidPasso(float t, float ob) {
+  unsigned long ora = millis();
+  float dt = pidUltimo ? (ora - pidUltimo) / 1000.0f : 60.0f;
+  if (dt > 300) dt = 300;
+  if (dt < 1) return;   // chiamate ravvicinate (nuovi tentativi di lettura): niente
+  pidUltimo = ora;
+  // derivata sulla misura: pendenza sugli ultimi ~10 minuti
+  if (pidTN == 11) { memmove(pidT, pidT + 1, 10 * sizeof(float)); memmove(pidTMs, pidTMs + 1, 10 * sizeof(unsigned long)); pidTN = 10; }
+  pidT[pidTN] = t; pidTMs[pidTN] = ora; pidTN++;
+  float pend = 0;
+  if (pidTN >= 3 && pidTMs[pidTN - 1] > pidTMs[0]) pend = (pidT[pidTN - 1] - pidT[0]) / ((pidTMs[pidTN - 1] - pidTMs[0]) / 1000.0f);
+  float e = ob - t;
+  float p = PID_KP * e, d = -PID_KD * pend;
+  float u = p + pidI + d;
+  // anti-windup: l'integrale cresce solo se l'uscita non e' gia' al massimo (e scende solo se non e' gia' a zero)
+  if (!((u >= 100 && e > 0) || (u <= 0 && e < 0))) pidI = constrain(pidI + PID_KI * e * dt, 0.0f, 100.0f);
+  u = constrain(p + pidI + d, 0.0f, 100.0f);
+  pidUscita = u; pidErr = e;
+  int voluto = u < 20 ? 0 : min(100, (int)lroundf(u / 10) * 10);
+  bool troppoCaldo = t > ob + 0.5f;
+  if (troppoCaldo) voluto = 0;
+  // cambi al massimo ogni 3 minuti e di almeno 10 %; subito se la stanza e' troppo calda o al primo calcolo
+  if (voluto != pidPct && (pidPct < 0 || (troppoCaldo && voluto == 0) || (abs(voluto - pidPct) >= 10 && ora - pidCambio >= 180000UL))) {
+    Serial.printf("[PID] t %.1f ob %.1f e %.2f P %.0f I %.0f D %.0f -> %d %%\n", t, ob, e, p, pidI, d, voluto);
+    pidPct = voluto; pidCambio = ora; mqPresenzaCambiata = true;
+  }
+  pidUsato = true;
+  if (pidPct >= 20) { millApplicaPotenza(); applica(RISCALDA); }
+  else { applica(RIPOSO); }
+}
+
+String pidJson() {
+  char b[160];
+  snprintf(b, sizeof(b), "{\"attivo\":%d,\"in_uso\":%d,\"potenza_pct\":%d,\"uscita\":%.0f,\"errore\":%.2f,\"integrale\":%.0f}",
+           pidOn ? 1 : 0, pidUsato ? 1 : 0, pidPct, isnan(pidUscita) ? -1.0f : pidUscita, isnan(pidErr) ? 0.0f : pidErr, pidI);
+  return String(b);
+}
+
 // ---------------------------------------------------------------- LOGICA
 void tgAvvisa(const String &testo);
 bool inSicura = false;   // per avvisare su Telegram quando si entra/esce
@@ -743,7 +816,8 @@ void ciclo() {
   }
   aggiornaAnticipo();
 
-  if (!attivo) return;
+  pidUsato = false;   // diventa true solo se in questo giro regola il PID
+  if (!attivo) { millApplicaPotenza(); return; }
   // termometro della stanza assente da 5 minuti: si usa la temperatura della Mill (riserva);
   // se manca anche quella, modalita' sicura (la Mill si regola da sola sull'obiettivo)
   bool tAssente5 = ultimaLettura == 0 ? millis() > 300000UL : millis() - ultimaLettura > 300000UL;
@@ -763,12 +837,14 @@ void ciclo() {
                             String(obiettivo(), 1) + " °C."
                       : "Controllo normale ripristinato.");
   }
-  if (sensoreScaduto) { applica(SICURA); return; }   // la stufa si regola da sola (ha la precedenza)
-  if (finestraAttiva) { applica(FINESTRA); return; } // finestra aperta: pausa
+  if (sensoreScaduto) { millApplicaPotenza(); applica(SICURA); return; }   // la stufa si regola da sola (ha la precedenza)
+  if (finestraAttiva) { applica(FINESTRA); return; } // finestra aperta: pausa (il PID resta fermo)
   if (!ok && !riserva) return;
 
   float ob = obiettivo();
   float t = riserva ? millTemp : tempStanza;
+  if (pidOn) { pidPasso(t, ob); return; }
+  millApplicaPotenza();   // senza PID: potenza normale (o ridotta dal limite)
   if (t < ob - ISTERESI_BASSA) applica(RISCALDA);
   else if (t > ob + ISTERESI_ALTA) applica(RIPOSO);
   else if (stato == SCONOSCIUTO || stato == SICURA || stato == FINESTRA) applica(RIPOSO);
@@ -936,6 +1012,7 @@ const char *TG_AIUTO =
   "Spegni / Accendi - spegne la stufa finché non la riaccendi (resta l'antigelo) / la riaccende sul programma\n"
   "Limite - potenza della casa e stato del limite; Limite on/off - attiva o spegne la pausa per potenza\n"
   "Soglia 3200 / Rientro 2800 - watt della casa oltre cui la stufa si riduce (poi pausa) / sotto cui riparte\n"
+  "Pid on/off - potenza dosata sul termometro (on) o vecchio acceso/spento (off); Pid - stato\n"
   "Blocco on/off - blocco bambini dei tasti della stufa; Potenza 90 - potenza massima normale della stufa (%)\n"
   "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
@@ -966,6 +1043,11 @@ String testoCasa();
 extern String limDaOra;
 int stufaWOra();
 String cmdBlocco(String v);
+String cmdPid(String v);
+String pidJson();
+extern bool pidOn, pidUsato;
+extern int pidPct;
+extern float pidUscita, pidErr;
 String cmdPotenzaMax(const String &v);
 String cmdLimiteOn(String v);
 String cmdSoglia(const String &v, bool rientro);
@@ -1116,6 +1198,8 @@ String eseguiComando(String testo) {
   char lettera = parola == "comfort" ? 'C' : parola == "sonno" ? 'S' : parola == "assente" ? 'A' : 0;
   if (parola == "start" || parola == "stato") {
     return testoStato();
+  } else if (parola == "pid") {
+    return cmdPid(valore);
   } else if (parola == "blocco") {
     return cmdBlocco(valore);
   } else if (parola == "potenza" && valore.length()) {
@@ -1522,7 +1606,7 @@ void mqPubblicaSeServe() {
   String firma; serializeJson(d, firma);
   firma += sProg;
   firma += String(limiteOn) + sogliaW + '/' + rientroW + (pausaLimiteAttiva() ? limDaOra : String());   // senza la fonte della misura
-  firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + millBlocco + '/' + tempRiserva + '/' + stufaWOra() / 50;
+  firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + millBlocco + '/' + tempRiserva + '/' + stufaWOra() / 50 + '/' + pidOn + pidUsato + pidPct;
   firma += sCons;
 
   if (mqPresenzaCambiata) { mqPresenzaCambiata = false; mqForzaPubblica = true; }
@@ -1545,6 +1629,7 @@ void mqPubblicaSeServe() {
   pub("limite", sLimite);
   if (millBlocco >= 0) pub("blocco", millBlocco ? "1" : "0");
   pub("stufa_w", String(stufaWOra()));
+  pub("pid", pidJson());
   pub("sostituita", sostituisci ? "1" : "0");
   pub("comfort", sComfort);
   pub("sonno", sSonno);
@@ -1622,6 +1707,7 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/allarme_min") risposta = cmdAllarme(v);
   else if (t == "set/limite_on") risposta = cmdLimiteOn(v);
   else if (t == "set/blocco") risposta = cmdBlocco(v);
+  else if (t == "set/pid") risposta = cmdPid(v);
   else if (t == "set/potenza_pct") risposta = cmdPotenzaMax(v);
   else if (t == "set/soglia_w") risposta = cmdSoglia(v, false);
   else if (t == "set/rientro_w") risposta = cmdSoglia(v, true);
@@ -1987,6 +2073,10 @@ void diagJson(JsonDocument &d) {
   d["fonte_temp"] = tempRiserva ? "mill" : "timmerflotte";
   d["mill_temp"] = isnan(millTemp) ? -99.0f : roundf(millTemp * 10) / 10;
   d["mill_potenza_pct"] = millPotPct;
+  d["pid_on"] = pidOn ? 1 : 0;
+  d["pid_pct"] = pidPct;
+  d["pid_uscita"] = isnan(pidUscita) ? -1 : lroundf(pidUscita);
+  d["pid_err"] = isnan(pidErr) ? 0 : roundf(pidErr * 100) / 100;
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
@@ -2583,7 +2673,7 @@ void limiteLoop() {
   ultimo = millis();
   casaAggiorna();
   // potenza della stufa a piena potenza (W): misurata dalla Mill quando non e' ridotta
-  if (potenzaMill > 300 && !limRidottaOn) stufaWRif = (int)potenzaMill;
+  if (potenzaMill > 100 && millPotPct >= 20) stufaWRif = (int)(potenzaMill * potNormale / millPotPct);
   int stufaW = stufaWRif > 0 ? stufaWRif : 1350;
   int stufaRid = stufaW * LIM_RIDOTTA / max(potNormale, 10);   // potenza a potenza ridotta
   bool vaNormale = !casaValida() || !limiteOn;
@@ -2642,11 +2732,8 @@ bool limiteLivello(int liv) {
   bool rid = liv >= 1;
   if (rid != limRidottaOn) {
     // la riduzione si applica alla Mill; se non riesce si riprova dopo 30 s
-    static unsigned long fallitoAlle = 0;
-    if (fallitoAlle && millis() - fallitoAlle < 30000UL) return false;
-    if (!millPotenza(rid ? LIM_RIDOTTA : potNormale)) { fallitoAlle = millis(); if (!fallitoAlle) fallitoAlle = 1; return false; }
-    fallitoAlle = 0;
     limRidottaOn = rid;
+    if (!millApplicaPotenza()) { limRidottaOn = !rid; return false; }
   }
   bool primaPausa = inPausaLimite;
   inPausaLimite = liv == 2;
@@ -2705,6 +2792,15 @@ int stufaWOra() {
   return lroundf(potenzaMill);
 }
 
+String cmdPid(String v) {
+  v.trim(); v.toLowerCase();
+  if (v.isEmpty()) return "PID " + String(pidOn ? "attivo" : "spento") + ": " + pidJson();
+  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
+  pidOn = v == "on"; prefs.putBool("pidOn", pidOn);
+  pidPct = -1; pidUsato = false; ultimoPoll = 0; mqPresenzaCambiata = true;
+  return esito(true, pidOn ? String("PID attivo: la potenza della stufa viene dosata sul termometro della stanza.") : String("PID spento: torna il vecchio acceso/spento."));
+}
+
 String cmdBlocco(String v) {
   v.trim(); v.toLowerCase();
   if (v.isEmpty()) return millBlocco < 0 ? String("Blocco bambini: stato non ancora letto.") : String("Blocco bambini ") + (millBlocco ? "attivo." : "spento.");
@@ -2718,7 +2814,7 @@ String cmdPotenzaMax(const String &v) {
   float x;
   if (!leggiNumero(v, x) || x < 20 || x > 100) return esito(false, "Valore non valido: usa una percentuale tra 20 e 100.");
   potNormale = lroundf(x); prefs.putInt("potNorm", potNormale);
-  if (!limRidottaOn && !millPotenza(potNormale)) return esito(false, "Salvato, ma la stufa Mill non risponde: lo applico appena possibile.");
+  if (!millApplicaPotenza()) return esito(false, "Salvato, ma la stufa Mill non risponde: lo applico appena possibile.");
   mqPresenzaCambiata = true;
   return esito(true, "Potenza massima della stufa: " + String(potNormale) + " %.");
 }
@@ -2731,6 +2827,7 @@ String testoCasa() {
   else if (limRidottaOn) s += "\nStufa ridotta al " + String(LIM_RIDOTTA) + " % per potenza dalle " + limDaOra;
   s += "\nStufa: " + String(stufaWOra()) + " W, potenza massima " + String(millPotPct >= 0 ? millPotPct : potNormale) + " %";
   if (millBlocco == 1) s += ", blocco bambini attivo";
+  s += pidOn ? (pidUsato ? "\nRegolazione: PID, potenza " + String(pidPct) + " %" : String("\nRegolazione: PID (in attesa)")) : String("\nRegolazione: acceso/spento");
   if (tempRiserva) s += "\nTermometro di riserva: temperatura della Mill " + String(millTemp, 1) + " °C";
   return s;
 }
@@ -3171,6 +3268,7 @@ void setup() {
   sogliaW = prefs.getInt("limSog", 3200);
   rientroW = prefs.getInt("limRie", 2800);
   potNormale = prefs.getInt("potNorm", 90);
+  pidOn = prefs.getBool("pidOn", true);
   fuoriCasa = prefs.getBool("fuori", false);
   presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
