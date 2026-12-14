@@ -158,6 +158,8 @@ input[type=number].sm{width:6em}
     <div class="r"><small>Riduce la stufa sopra</small><span><input type="number" class="sm" id="sogW" step="100" min="1000" max="6000" aria-label="Soglia"> W</span></div>
     <div class="r"><small>Riparte sotto (casa + stufa)</small><span><input type="number" class="sm" id="rieW" step="100" min="500" max="6000" aria-label="Rientro"> W</span></div>
     <div class="r"><small>Potenza normale della stufa</small><span><input type="number" class="sm" id="potP" step="10" min="20" max="100" aria-label="Potenza normale"> %</span></div></div>
+   <div class="card"><div class="r"><div><h3>Regolazione dolce (PID)</h3><small id="pidTxt">Dosa la potenza della stufa invece di accenderla e spegnerla</small></div><label class="sw"><input type="checkbox" id="swPid" aria-label="Regolazione PID"><i></i></label></div>
+    <div class="r"><small>Potenza decisa adesso</small><b id="pidP">--</b></div></div>
    <div class="card"><div class="r"><div><h3>Blocco bambini</h3><small id="blkTxt">Blocca i tasti sulla stufa</small></div><label class="sw"><input type="checkbox" id="swBlk" aria-label="Blocco bambini"><i></i></label></div></div>
    <div class="card"><h3>Vacanza</h3>
     <div class="r"><small id="vacTxt">Non attiva</small><span><input type="date" id="vacData" aria-label="Ultimo giorno di vacanza"> <button class="btn" id="bVac">Attiva</button></span></div>
@@ -309,6 +311,10 @@ function renderLim(){
  $('limTxt').textContent=off?'Disattivato':(l.stato==='pausa'||l.in_pausa==1)?'Stufa in pausa: la casa consuma troppo'+da:l.stato==='ridotta'?'Stufa ridotta al '+(l.potenza_pct??50)+'%: la casa consuma molto'+da:'Prima riduce la stufa, poi la mette in pausa';
  const sw=num(st.stufa_w);$('stufaW').textContent=sw==null?'--':Math.round(sw)+' W'+(l.potenza_pct!=null?' · max '+l.potenza_pct+'%':'');
  if(ae!==$('potP')&&l.potenza_normale_pct!=null)$('potP').value=l.potenza_normale_pct;
+ let pd={};try{pd=JSON.parse(st.pid||'{}')}catch(e){}
+ $('swPid').checked=pd.attivo!==0&&pd.attivo!=='0';
+ $('pidP').textContent=pd.potenza_pct==null||pd.potenza_pct<0?'--':pd.potenza_pct==0?'Pausa':pd.potenza_pct+' %';
+ $('pidTxt').textContent=(pd.attivo==0||pd.attivo==='0')?'Spenta: la stufa si accende e si spegne a piena potenza':pd.in_uso==0?'In attesa (finestra aperta, modalità sicura o controllo spento)':'Dosa la potenza per tenere la stanza in temperatura';
  $('swBlk').checked=st.blocco==='1';$('blkTxt').textContent=st.blocco==='1'?'Tasti della stufa bloccati':'Tasti della stufa liberi';
  const c=$('cHum');if(w!=null){c.hidden=false;c.textContent=(num(st.umidita)!=null?'Umidità '+Math.round(num(st.umidita))+'% · ':'')+'Casa '+(w/1000).toFixed(1).replace('.',',')+' kW'}
 }
@@ -435,6 +441,7 @@ $('prezzo').addEventListener('change',()=>{const v=+$('prezzo').value;if(v>=0&&v
 $('swAnt').addEventListener('change',()=>pub('set/anticipo',$('swAnt').checked?'on':'off'));
 $('swFin').addEventListener('change',()=>pub('set/finestra_on',$('swFin').checked?'on':'off'));
 $('potP').addEventListener('change',()=>{const v=Math.round(+$('potP').value);if(v>=20&&v<=100){pub('set/potenza_pct',String(v));toast('Potenza normale: '+v+'%')}});
+$('swPid').addEventListener('change',()=>{const on=$('swPid').checked;pub('set/pid',on?'on':'off');toast(on?'Regolazione dolce attivata':'Torna ad acceso/spento')});
 $('swBlk').addEventListener('change',()=>{const on=$('swBlk').checked;pub('set/blocco',on?'on':'off');toast(on?'Blocco bambini attivato':'Blocco bambini tolto')});
 $('swLim').addEventListener('change',()=>pub('set/limite_on',$('swLim').checked?'on':'off'));
 $('sogW').addEventListener('change',()=>{const v=Math.round(+$('sogW').value);if(v>=1000){pub('set/soglia_w',String(v));toast('Soglia: '+v+' W')}});
