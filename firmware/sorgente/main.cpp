@@ -38,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.15-r11"
+#define FW_VERSION "2026.12.15-r12"
 
 WebServer server(80);
 Preferences prefs;
@@ -104,7 +104,7 @@ bool pausaLimiteAttiva() { return inPausaLimite && limiteOn; }
 bool limRidottaOn = false;      // potenza della Mill ridotta per il limite
 const int LIM_RIDOTTA = 50;     // potenza ridotta (%)
 bool limiteLivello(int liv);
-extern bool mqPresenzaCambiata;
+extern bool mqStatoCambiato;
 String testoCasa();
 int sostFascia = -1;
 
@@ -254,13 +254,6 @@ bool finestraOn = true;        // rilevamento finestra aperta
 float allarmeMin = 15.0;       // avviso Telegram sotto questa temperatura
 float prezzo = 0.33;           // euro per kWh
 bool esitoOk = true;           // esito dell'ultimo comando di impostazione
-bool fuoriCasa = false;        // presenza "fuori": Assente finche' non arriva "casa" (salvato in memoria)
-bool presenzaOn = true;        // se off il comando presenza viene salvato ma ignorato nella regolazione
-bool fuoriAttivo() { return fuoriCasa && presenzaOn; }
-String ntfyStato = "in attesa";   // esito dell'ultimo controllo del canale presenza del telefono
-WiFiClientSecure ntfyClient;      // connessione a ntfy.sh tenuta aperta (handshake lento)
-HTTPClient ntfyHttp;
-void ntfyChiudi() { ntfyHttp.end(); ntfyClient.stop(); }
 bool comandoDaMqtt = false;    // il comando in esecuzione arriva da MQTT (es. automazione del telefono)
 
 // Data di oggi "AAAA-MM-GG", "" se l'ora non e' sincronizzata
@@ -332,7 +325,7 @@ bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, i
 void aggiornaAnticipo() {
   modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
   char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
-  bool possibile = anticipoOn && attivo && !stufaSpenta && !pausaLimiteAttiva() && !sostituisci && !fuoriAttivo() && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+  bool possibile = anticipoOn && attivo && !stufaSpenta && !pausaLimiteAttiva() && !sostituisci && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
                    tempModo(m) > tempModo(att);
   bool prima = anticipoInCorso;
   if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
@@ -347,12 +340,11 @@ void aggiornaAnticipo() {
     Serial.printf("[ANTICIPO] %s\n", anticipoInCorso ? (String(nomeModo(anticipoModo)) + " alle " + hhmm(anticipoOra)).c_str() : "terminato");
 }
 
-// Obiettivo effettivo: spenta (antigelo) > vacanza > fuori casa > avvio anticipato > programma/sostituzione
+// Obiettivo effettivo: spenta (antigelo) > vacanza > avvio anticipato > programma/sostituzione
 float obiettivo() {
   if (stufaSpenta) return antigelo;   // spenta: scalda solo se la stanza scende sotto l'antigelo
   if (pausaLimiteAttiva()) return antigelo;   // casa oltre il limite di potenza: pausa (resta l'antigelo)
   if (inVacanza()) return antigelo;
-  if (fuoriAttivo()) return tAssente;
   if (anticipoInCorso) return tempModo(anticipoModo);
   return targetAttuale();
 }
@@ -787,7 +779,7 @@ void pidPasso(float t, float ob) {
   // cambi al massimo ogni 3 minuti e di almeno 10 %; subito se la stanza e' troppo calda o al primo calcolo
   if (voluto != pidPct && (pidPct < 0 || (troppoCaldo && voluto == 0) || (abs(voluto - pidPct) >= 10 && ora - pidCambio >= 180000UL))) {
     Serial.printf("[PID] t %.1f ob %.1f e %.2f P %.0f I %.0f D %.0f -> %d %%\n", t, ob, e, p, pidI, d, voluto);
-    pidPct = voluto; pidCambio = ora; mqPresenzaCambiata = true;
+    pidPct = voluto; pidCambio = ora; mqStatoCambiato = true;
   }
   pidUsato = true;
   if (pidPct >= 20) { millApplicaPotenza(); applica(RISCALDA); }
@@ -821,7 +813,7 @@ void ciclo() {
     if (++dgTentativo < 3) dgRiprovaAlle = millis() + 4000UL;
     else {
       dgTentativo = 0; dgAzzeraSeNuovoGiorno(); dgPerseOggi++;
-      dgPausaSecondarie = millis();   // per 5 minuti niente ntfy/controllo versione: memoria al termometro
+      dgPausaSecondarie = millis();   // per 5 minuti niente controllo versione: memoria al termometro
       // ultima difesa: se da 10 minuti nessuna lettura riesce per mancanza di memoria (l'hub risponde ma l'ESP32
       // non riesce ad aprire la connessione), riavvio controllato: i dati sono salvati e torna tutto in ~15 s.
       // Al massimo un riavvio ogni 30 minuti (conta il tempo dall'avvio).
@@ -847,7 +839,7 @@ void ciclo() {
     tgAvvisa(riserva ? "Termometro della stanza non raggiungibile: uso la temperatura misurata dalla stufa Mill (" + String(millTemp, 1) +
                            " °C) finché non torna."
                      : String("Termometro della stanza di nuovo raggiungibile: torno a usarlo."));
-    mqPresenzaCambiata = true;
+    mqStatoCambiato = true;
   }
   if (sensoreScaduto != inSicura) {
     inSicura = sensoreScaduto;
@@ -1001,8 +993,6 @@ String testoStato() {
   s += "\nModalità: " + String(nomeModo(modo)) + " " + String(tempModo(modo), 1) + " °C";
   if (sostituisci) s += " (sostituita fino al prossimo cambio)";
   if (stufaSpenta) s += " (non usata: stufa spenta)";
-  s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + (presenzaOn ? "" : " (automatica spenta)");
-  if (fuoriAttivo()) s += ": Assente " + String(tAssente, 1) + " °C finché non torni";
   if (inVacanza()) s += "\nVacanza fino al " + dataIt(vacanzaFino) + " compreso: antigelo " + String(antigelo, 1) + " °C";
   if (anticipoInCorso)
     s += "\nAvvio anticipato: già a " + String(tempModo(anticipoModo), 1) + " °C per " + nomeModo(anticipoModo) + " delle " + hhmm(anticipoOra);
@@ -1041,9 +1031,6 @@ const char *TG_AIUTO =
   "Finestra on/off - pausa se la stanza si raffredda di colpo\n"
   "Prezzo 0.33 - prezzo dell'energia in €/kWh\n"
   "Allarme 15 - avviso se la stanza scende sotto questa temperatura\n"
-  "Fuori / Casa - Assente finché non torni, poi di nuovo il programma\n"
-  "Presenza on / Presenza off - attiva o spegne la presenza automatica\n"
-  "Presenza link - link per l'automazione dell'iPhone (presenza link nuovo per cambiarli)\n"
   "Resoconto - resoconto della settimana in corso\n"
   "Diagnostica - stato tecnico dell'ESP32\n"
   "Riavvia - riavvia l'ESP32\n"
@@ -1056,7 +1043,6 @@ String testoResoconto();
 String cmdAggiorna();
 String cmdVersione();
 String cmdRiavvia();
-String testoPresenzaLink(bool nuovo);
 String testoCasa();
 extern String limDaOra;
 int stufaWOra();
@@ -1143,34 +1129,7 @@ String cmdFinestra(String v) {
   return esito(true, finestraOn ? "Rilevamento finestra aperta attivo." : "Rilevamento finestra aperta disattivato.");
 }
 
-bool mqPresenzaCambiata = false;   // ripubblica subito presenza / presenza_on
-
-// Presenza "fuori" / "casa" (anche dall'automazione del telefono via MQTT, eventualmente retained):
-// si applica solo se diversa da quella attuale, cosi' un messaggio retained non genera avvisi doppi.
-String cmdPresenza(String v) {
-  v.trim(); v.toLowerCase();
-  bool fuori;
-  if (v == "fuori" || v == "esco") fuori = true;
-  else if (v == "casa" || v == "torno") fuori = false;
-  else return esito(false, "Presenza non valida: usa fuori o casa.");
-  if (fuori == fuoriCasa) return esito(true, fuori ? "Già impostato fuori casa." : "Già a casa: la stufa segue il programma.");
-  fuoriCasa = fuori;
-  prefs.putBool("fuori", fuori);
-  if (!fuori) impostaSost(0);   // al rientro: programma normale, senza Sostituisci rimasti
-  ultimoPoll = 0;               // applica subito (ed eventualmente scalda subito)
-  aggiornaAnticipo();
-  mqPresenzaCambiata = true;
-  String r;
-  if (fuori) r = "Sei uscito: stufa in Assente (" + String(tAssente, 1) + " °C) finché non torni.";
-  else {
-    char m = modoAttuale();
-    r = "Bentornato: stufa sul programma (" + String(nomeModo(m)) + ", " + String(tempModo(m), 1) + " °C).";
-  }
-  if (!presenzaOn) r += " (Presenza automatica spenta: salvato ma non usato.)";
-  // se arriva da MQTT (telefono) o dalla pagina web, avvisa su Telegram; da Telegram basta la risposta
-  if (comandoDaMqtt) tgAvvisa(r);
-  return esito(true, r);
-}
+bool mqStatoCambiato = false;   // ripubblica subito lo stato
 
 // Spegne (true) o riaccende (false) la stufa. Riaccesa torna al programma.
 String cmdSpenta(bool spegni) {
@@ -1178,23 +1137,13 @@ String cmdSpenta(bool spegni) {
   stufaSpenta = spegni;
   if (cambia) prefs.putBool("spenta", spegni);
   if (spegni) impostaSost(0);
-  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;   // applica e ripubblica subito
+  ultimoPoll = 0; aggiornaAnticipo(); mqStatoCambiato = true;   // applica e ripubblica subito
   if (spegni)
     return esito(true, String(cambia ? "Stufa spenta" : "Stufa già spenta") + ": resta spenta finché non la riaccendi (scrivi accendi). "
                        "Protezione antigelo attiva: scalda solo se la stanza scende sotto " + String(antigelo, 1) + " °C.");
   char m = modoAttuale();
   return esito(true, String(cambia ? "Stufa riaccesa" : "Stufa già accesa") + ": segue il programma, ora " + nomeModo(m) + " " +
                      String(tempModo(m), 1) + " °C.");
-}
-
-String cmdPresenzaOn(String v) {
-  v.trim(); v.toLowerCase();
-  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
-  presenzaOn = v == "on";
-  prefs.putBool("presOn", presenzaOn);
-  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
-  return esito(true, presenzaOn ? "Presenza automatica attiva (fuori = Assente finché non torni)."
-                                : "Presenza automatica spenta: i comandi fuori/casa vengono salvati ma ignorati.");
 }
 
 // Porta un comando nella forma "comfort 21": minuscolo, senza "/" iniziale ne' "@nomebot".
@@ -1233,7 +1182,7 @@ String eseguiComando(String testo) {
   } else if (parola == "accendi" || parola == "acceso" || parola == "accesa") {
     return cmdSpenta(false);
   } else if (lettera && valore.isEmpty()) {
-    if (stufaSpenta) { stufaSpenta = false; prefs.putBool("spenta", false); mqPresenzaCambiata = true; }   // un modo la riaccende
+    if (stufaSpenta) { stufaSpenta = false; prefs.putBool("spenta", false); mqStatoCambiato = true; }   // un modo la riaccende
     impostaSost(lettera); ultimoPoll = 0;
     String pc = prossimoCambio();
     return String(nomeModo(lettera)) + " " + String(tempModo(lettera), 1) + " °C fino al prossimo cambio di fascia" +
@@ -1268,12 +1217,6 @@ String eseguiComando(String testo) {
     return cmdFinestra(valore);
   } else if (parola == "consumi" || parola == "consumo") {
     return testoConsumi();
-  } else if (parola == "fuori" || parola == "casa" || parola == "esco" || parola == "torno") {
-    return cmdPresenza(parola);
-  } else if (parola == "presenza") {
-    if (valore == "on" || valore == "off") return cmdPresenzaOn(valore);
-    if (valore.startsWith("link")) return "I link della presenza si chiedono solo su Telegram: scrivi presenza link.";
-    return String("Presenza: ") + (fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta") + ".";
   } else if (parola == "diagnostica") {
     return testoDiagnostica();
   } else if (parola == "resoconto") {
@@ -1296,9 +1239,6 @@ void tgComando(const String &chat, const String &nome, const String &testo) {
     return;
   }
   if (chat != tgOwner) { tgInvia(chat, "Non autorizzato", false); return; }
-  // i link della presenza contengono il canale segreto: solo su Telegram, mai su MQTT
-  String n = normalizzaComando(testo);
-  if (n == "presenza link" || n == "presenza link nuovo") { tgInvia(chat, testoPresenzaLink(n.endsWith("nuovo"))); return; }
   tgInvia(chat, eseguiComando(testo));
 }
 
@@ -1600,14 +1540,11 @@ void mqPubblicaSeServe() {
   JsonDocument d;
   if (sTemp.length()) d["temperatura"] = serialized(sTemp);
   if (sUmid.length()) d["umidita"] = serialized(sUmid);
-  const char *sModo = stufaSpenta ? "Spenta" : fuoriAttivo() ? "Assente (fuori casa)" : nomeModo(modo);
+  const char *sModo = stufaSpenta ? "Spenta" : nomeModo(modo);
   const char *sStufa = stufaSpenta ? "spenta" : (pausaLimiteAttiva() && attivo) ? "limite" : stufaBreve();
   String sLimite = limiteJson();
   d["modo"] = sModo;
   d["spenta"] = stufaSpenta ? 1 : 0;
-  d["presenza"] = fuoriCasa ? "fuori" : "casa";
-  d["presenza_on"] = presenzaOn ? "on" : "off";
-  d["fuori_casa"] = fuoriAttivo() ? 1 : 0;
   d["obiettivo"] = serialized(sObiettivo);
   d["stufa"] = sStufa;
   d["sostituita"] = sostituisci ? 1 : 0;
@@ -1635,7 +1572,7 @@ void mqPubblicaSeServe() {
   firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + millBlocco + '/' + tempRiserva + '/' + stufaWOra() / 50 + '/' + pidOn + pidUsato + pidPct;
   firma += sCons;
 
-  if (mqPresenzaCambiata) { mqPresenzaCambiata = false; mqForzaPubblica = true; }
+  if (mqStatoCambiato) { mqStatoCambiato = false; mqForzaPubblica = true; }
   if (!mqForzaPubblica && firma == mqFirma && millis() - mqUltimaPubblicazione < 60000UL) return;
   mqForzaPubblica = false;
   mqFirma = firma;
@@ -1647,8 +1584,6 @@ void mqPubblicaSeServe() {
   if (sTemp.length()) pub("temperatura", sTemp);
   if (sUmid.length()) pub("umidita", sUmid);
   pub("modo", sModo);
-  pub("presenza", fuoriCasa ? "fuori" : "casa");
-  pub("presenza_on", presenzaOn ? "on" : "off");
   pub("obiettivo", sObiettivo);
   pub("stufa", sStufa);
   pub("spenta", stufaSpenta ? "1" : "0");
@@ -1704,14 +1639,7 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
 
   String risposta;
   comandoDaMqtt = true;
-  if (t == "set/presenza") {
-    bool prima = fuoriCasa;
-    risposta = cmdPresenza(v);
-    // retained ricevuto di nuovo al ricollegamento, nessun cambio: niente risposta
-    if (esitoOk && prima == fuoriCasa) { comandoDaMqtt = false; return; }
-  }
-  else if (t == "set/presenza_on") risposta = cmdPresenzaOn(v);
-  else if (t == "cmd") risposta = eseguiComando(v);
+  if (t == "cmd") risposta = eseguiComando(v);
   else if (t == "set/modo") {
     String m = normalizzaComando(v);
     if (m == "comfort" || m == "sonno" || m == "assente" || m == "programma") risposta = eseguiComando(m);
@@ -1793,6 +1721,10 @@ void mqLoop() {
     mqtt.publish(lwt.c_str(), "1", true);
     mqtt.subscribe(mqTopic("cmd").c_str(), 1);
     mqtt.subscribe(mqTopic("set/#").c_str(), 1);
+    if (!prefs.isKey("presPul")) {   // una volta: toglie dal broker i vecchi topic retained della presenza (funzione rimossa)
+      bool a = mqtt.publish(mqTopic("presenza").c_str(), "", true), b = mqtt.publish(mqTopic("presenza_on").c_str(), "", true);
+      if (a && b) prefs.putBool("presPul", true);
+    }
     mqForzaPubblica = true;
     mqStoriaDaPubblicare = true;
     mqPubblicaSeServe();
@@ -2119,8 +2051,6 @@ void diagJson(JsonDocument &d) {
   d["dirigera_err_oggi"] = dgErrOggi;
   d["dirigera_perse_oggi"] = dgPerseOggi;
   d["dirigera_ultimo_err"] = dgUltimoErr;
-  d["presenza"] = fuoriCasa ? "fuori" : "casa";
-  d["presenza_link"] = ntfyStato;
   d["casa_w"] = casaValida() ? casaW : -1;
   d["misuratore"] = tyStato;
   d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
@@ -2148,7 +2078,6 @@ String testoDiagnostica() {
   s += "\nMemoria libera: " + String(ESP.getFreeHeap()) + " byte (minimo " + String(ESP.getMinFreeHeap()) +
        ", blocco più grande " + String(ESP.getMaxAllocHeap()) + ")";
   s += "\nUltimo riavvio: " + String(motivoReset());
-  s += "\nPresenza: " + String(fuoriCasa ? "fuori casa" : "a casa") + ", automatica " + (presenzaOn ? "attiva" : "spenta");
   s += "\nStufa Mill: " + String(millOk() ? "ok" : "non risponde");
   s += "\nDIRIGERA: " + String(dirigeraOk() ? "ok" : "non risponde");
   s += "\n" + testoCasa();
@@ -2284,8 +2213,8 @@ void aggRegistraEsito(const String &err) {
 }
 
 String aggLeggiVersioneUnaVolta() {
-  // libera memoria per il TLS verso GitHub: chiude Telegram, hub e ntfy (si ricollegano da soli). Resta solo l'MQTT.
-  tgReset(); dgClient.stop(); ntfyChiudi();
+  // libera memoria per il TLS verso GitHub: chiude Telegram e hub (si ricollegano da soli). Resta solo l'MQTT.
+  tgReset(); dgClient.stop();
   if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) {
     Serial.printf("[AGG] rimandato: blocco libero %u\n", (unsigned)ESP.getMaxAllocHeap());
     return AGG_MEMORIA;
@@ -2366,7 +2295,7 @@ String cmdAggiorna() {
 
 // Scarica il .bin e lo scrive nella partizione OTA libera. Ritorna "" se ok.
 String aggScarica() {
-  tgReset(); dgClient.stop(); ntfyChiudi();   // libera memoria: chiude le altre connessioni TLS tranne l'MQTT
+  tgReset(); dgClient.stop();   // libera memoria: chiude le altre connessioni TLS tranne l'MQTT
   WiFiClientSecure c;
   c.setCACert(CA_AGGIORNA);
   c.setHandshakeTimeout(10);
@@ -2439,105 +2368,6 @@ void mqPubblicaAgg() {
   d["stato"] = aggStato;
   String s; serializeJson(d, s);
   mqtt.publish(mqTopic("aggiornamento").c_str(), s.c_str(), true);
-}
-
-// ---------------------------------------------------------------- PRESENZA DAL TELEFONO VIA ntfy.sh
-// Il telefono apre https://ntfy.sh/<canale>/publish?message=fuori (o casa). L'ESP32 interroga il canale ogni 30 s.
-// Il nome del canale e' segreto: sta solo nella memoria dell'ESP32, si legge con "presenza link" su Telegram.
-String ntfyCanale, ntfyUltimoId;
-unsigned long ntfyUltimoPoll = 0;
-bool ntfyPrimo = true;          // primo controllo dopo l'avvio: guarda gli ultimi 5 minuti
-unsigned long ntfyMs = 0, ntfyHandshakeMs = 0;
-const char *CA_NTFY = PEM_ISRG_X2 PEM_ROOT_YE PEM_ISRG_X1 PEM_ROOT_YR;
-
-String ntfyNuovoNome() {
-  const char *az = "abcdefghijklmnopqrstuvwxyz0123456789";
-  String s = "stufa-";
-  for (int i = 0; i < 24; i++) s += az[esp_random() % 36];
-  return s;
-}
-
-void ntfySetup() {
-  ntfyCanale = prefs.isKey("ntfyCh") ? prefs.getString("ntfyCh", "") : "";
-  if (ntfyCanale.length() < 20) { ntfyCanale = ntfyNuovoNome(); prefs.putString("ntfyCh", ntfyCanale); }
-  ntfyUltimoId = prefs.isKey("ntfyId") ? prefs.getString("ntfyId", "") : "";
-}
-
-String testoPresenzaLink(bool nuovo) {
-  if (nuovo) {
-    ntfyCanale = ntfyNuovoNome(); prefs.putString("ntfyCh", ntfyCanale);
-    ntfyUltimoId = ""; prefs.remove("ntfyId"); ntfyPrimo = true;
-  }
-  String base = "https://ntfy.sh/" + ntfyCanale + "/publish?message=";
-  return String(nuovo ? "Nuovi link creati: quelli vecchi non funzionano più.\n\n" : "") +
-         "Link per l'iPhone (azione \"Ottieni contenuti dell'URL\"):\n\nQuando esci:\n" + base + "fuori\n\nQuando torni:\n" + base + "casa\n\n"
-         "Tienili riservati: chi li conosce può cambiare la presenza. Per cambiarli scrivi: presenza link nuovo";
-}
-
-void ntfyPoll() {
-  // ogni 60 s, connessione aperta e chiusa ogni volta: una connessione TLS fissa toglierebbe ~45 KB di memoria
-  // al DIRIGERA e agli aggiornamenti. L'handshake (certificati ECDSA P-384) dura circa 6 s.
-  if (millis() < 30000UL || (ntfyUltimoPoll && millis() - ntfyUltimoPoll < 60000UL)) return;
-  struct tm t;
-  if (!oraLocale(t)) return;   // serve l'ora esatta per il certificato
-  ntfyUltimoPoll = millis();
-  String since = ntfyPrimo || ntfyUltimoId.isEmpty() ? String("5m") : ntfyUltimoId;
-  // client nuovo a ogni controllo: un client riusato dopo un errore TLS puo' restare bloccato
-  // ("Memory allocation failed" per sempre); a fine funzione viene distrutto e la memoria liberata
-  tgReset(); dgClient.stop();   // una sola connessione TLS secondaria alla volta: Telegram e hub si ricollegano da soli
-  WiFiClientSecure c;
-  HTTPClient http;
-  c.setCACert(CA_NTFY);
-  c.setHandshakeTimeout(15);
-  http.setReuse(false);
-  http.setConnectTimeout(5000);
-  http.setTimeout(5000);
-  unsigned long t0 = millis();
-  bool giaAperta = c.connected();
-  if (!http.begin(c, "https://ntfy.sh/" + ntfyCanale + "/json?poll=1&since=" + since)) return;
-  int rc = http.GET();
-  ntfyMs = millis() - t0;
-  if (!giaAperta) ntfyHandshakeMs = ntfyMs;
-  if (rc != 200) {
-    char tls[80] = "";
-    c.lastError(tls, sizeof(tls));
-    ntfyStato = "errore " + httpErrore(rc) + (tls[0] ? String(" TLS: ") + tls : String()) + " (" + String(ntfyMs) + " ms)";
-    if (rc > 0) http.getString();
-    http.end();
-    c.stop();
-    static unsigned long ultimoLog = 0;
-    if (millis() - ultimoLog > 600000UL) { ultimoLog = millis(); Serial.printf("[NTFY] errore %s\n", httpErrore(rc).c_str()); }
-    return;
-  }
-  String corpo = http.getString();
-  http.end(); c.stop();
-  ntfyPrimo = false;
-  ntfyStato = "ok (" + String(ntfyMs) + " ms)";
-  // una riga JSON per messaggio, in ordine: conta solo l'ultimo
-  String ultimoTesto, ultimoId;
-  int i = 0;
-  while (i < (int)corpo.length()) {
-    int fine = corpo.indexOf('\n', i);
-    if (fine < 0) fine = corpo.length();
-    String riga = corpo.substring(i, fine);
-    i = fine + 1;
-    if (riga.length() < 5) continue;
-    JsonDocument d;
-    if (deserializeJson(d, riga)) continue;
-    if (String(d["event"] | "") != "message") continue;
-    ultimoId = d["id"] | "";
-    ultimoTesto = d["message"] | "";
-  }
-  if (ultimoId.isEmpty() || ultimoId == ntfyUltimoId) return;
-  ntfyUltimoId = ultimoId;
-  prefs.putString("ntfyId", ultimoId);
-  ultimoTesto.trim(); ultimoTesto.toLowerCase();
-  if (ultimoTesto != "fuori" && ultimoTesto != "casa") { Serial.println("[NTFY] messaggio ignorato"); return; }
-  Serial.printf("[NTFY] presenza: %s\n", ultimoTesto.c_str());
-  comandoDaMqtt = true;           // dal telefono: avvisa su Telegram se cambia
-  cmdPresenza(ultimoTesto);
-  comandoDaMqtt = false;
-  mqForzaPubblica = true;
 }
 
 // ---------------------------------------------------------------- MISURATORE DELLA CASA (Tuya locale 3.5) E LIMITE DI POTENZA
@@ -2798,7 +2628,7 @@ bool limiteLivello(int liv) {
   if (liv > 0 && (liv == 1 && !primaPausa)) { limDa = millis(); limDaOra = oraAdesso(); }
   if (liv == 2) { limDa = millis(); limDaOra = oraAdesso(); }
   limSottoDa = 0;
-  ultimoPoll = 0; aggiornaAnticipo(); mqPresenzaCambiata = true;
+  ultimoPoll = 0; aggiornaAnticipo(); mqStatoCambiato = true;
   Serial.printf("[LIMITE] livello %d (casa %d W)\n", liv, casaW);
   return true;
 }
@@ -2829,7 +2659,7 @@ void casaPubblicaSeServe() {
 String cmdLimiteOn(String v) {
   v.trim(); v.toLowerCase();
   if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
-  limiteOn = v == "on"; prefs.putBool("limOn", limiteOn); mqPresenzaCambiata = true; ultimoPoll = 0;
+  limiteOn = v == "on"; prefs.putBool("limOn", limiteOn); mqStatoCambiato = true; ultimoPoll = 0;
   return esito(true, limiteOn ? "Limite di potenza attivo: pausa sopra " + String(sogliaW) + " W, rientro sotto " + String(rientroW) + " W."
                               : String("Limite di potenza disattivato."));
 }
@@ -2840,7 +2670,7 @@ String cmdSoglia(const String &v, bool rientro) {
   if (rientro && w >= sogliaW) return esito(false, "Il rientro deve essere più basso della soglia (" + String(sogliaW) + " W).");
   if (!rientro && w <= rientroW) return esito(false, "La soglia deve essere più alta del rientro (" + String(rientroW) + " W).");
   if (rientro) { rientroW = w; prefs.putInt("limRie", w); } else { sogliaW = w; prefs.putInt("limSog", w); }
-  mqPresenzaCambiata = true;
+  mqStatoCambiato = true;
   return esito(true, String(rientro ? "Rientro" : "Soglia") + " impostato a " + String(w) + " W.");
 }
 
@@ -2855,7 +2685,7 @@ String cmdPid(String v) {
   if (v.isEmpty()) return "PID " + String(pidOn ? "attivo" : "spento") + ": " + pidJson();
   if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
   pidOn = v == "on"; prefs.putBool("pidOn", pidOn);
-  pidPct = -1; pidUsato = false; ultimoPoll = 0; mqPresenzaCambiata = true;
+  pidPct = -1; pidUsato = false; ultimoPoll = 0; mqStatoCambiato = true;
   return esito(true, pidOn ? String("PID attivo: la potenza della stufa viene dosata sul termometro della stanza.") : String("PID spento: torna il vecchio acceso/spento."));
 }
 
@@ -2864,7 +2694,7 @@ String cmdBlocco(String v) {
   if (v.isEmpty()) return millBlocco < 0 ? String("Blocco bambini: stato non ancora letto.") : String("Blocco bambini ") + (millBlocco ? "attivo." : "spento.");
   if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
   if (!millImpostaBlocco(v == "on")) return esito(false, "La stufa Mill non risponde: blocco non cambiato.");
-  mqPresenzaCambiata = true;
+  mqStatoCambiato = true;
   return esito(true, millBlocco ? "Blocco bambini attivo: i tasti della stufa sono bloccati." : "Blocco bambini spento.");
 }
 
@@ -2873,7 +2703,7 @@ String cmdPotenzaMax(const String &v) {
   if (!leggiNumero(v, x) || x < 20 || x > 100) return esito(false, "Valore non valido: usa una percentuale tra 20 e 100.");
   potNormale = lroundf(x); prefs.putInt("potNorm", potNormale);
   if (!millApplicaPotenza()) return esito(false, "Salvato, ma la stufa Mill non risponde: lo applico appena possibile.");
-  mqPresenzaCambiata = true;
+  mqStatoCambiato = true;
   return esito(true, "Potenza massima della stufa: " + String(potNormale) + " %.");
 }
 
@@ -3030,7 +2860,6 @@ void paginaHome() {
       h += "<br>Casa: <b>" + (casaValida() ? String(casaW) + " W" : String("--")) + "</b> &middot; limite " +
            (limiteOn ? String(sogliaW) + "/" + String(rientroW) + " W" : String("spento")) +
            (pausaLimiteAttiva() ? " &middot; <b>stufa in pausa per potenza</b> dalle " + limDaOra : String());
-    if (fuoriAttivo()) h += "<br><b>Fuori casa</b>: Assente " + String(tAssente, 1) + "&deg; finch&eacute; non torni";
     if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
     if (anticipoInCorso)
       h += "<br><b>Avvio anticipato</b>: gi&agrave; a " + String(tempModo(anticipoModo), 1) + "&deg; per " + nomeModo(anticipoModo) +
@@ -3053,17 +2882,6 @@ void paginaHome() {
          "<span>Ieri</span><b>" + String(whIeri / 1000.0, 2) + " kWh &middot; " + String(whIeri / 1000.0 * prezzo, 2) + " &euro;</b>"
          "<span>Potenza ora</span><b>" + String(potenzaUtile, 0) + " W</b>"
          "<span>Velocit&agrave; di riscaldamento</span><b>" + String(velocita, 1) + " &deg;C/h</b></div></div>";
-    svuota(false);
-
-    // presenza (fuori casa / a casa)
-    h += String("<form method='post' action='/presenza' class='c'><h3>Presenza</h3><p style='margin:0 0 10px'>") +
-         (fuoriCasa ? "<b>Fuori casa</b>: Assente finch&eacute; non torni." : "<b>A casa</b>: la stufa segue il programma.") +
-         (presenzaOn ? "" : " <small>(presenza automatica spenta: ignorata)</small>") + "</p><div class='r'>" +
-         (fuoriCasa ? "<button name='p' value='casa'>Sono a casa</button>" : "<button name='p' value='fuori'>Esco</button>") +
-         "<button class='sec' name='on' value='" + (presenzaOn ? "off" : "on") + "'>" +
-         (presenzaOn ? "Spegni presenza automatica" : "Attiva presenza automatica") + "</button></div>"
-         "<small style='display:block;margin-top:10px;word-break:break-all'>Link per l'iPhone (solo rete di casa):<br>"
-         "https://ntfy.sh/" + ntfyCanale + "/publish?message=fuori<br>https://ntfy.sh/" + ntfyCanale + "/publish?message=casa</small></form>";
     svuota(false);
 
     // vacanza
@@ -3245,15 +3063,6 @@ void setupWeb() {
     b.svuota();
     server.sendContent("");
   });
-  server.on("/presenza", HTTP_POST, []() {
-    comandoDaMqtt = true;   // dalla pagina web: avvisa anche su Telegram
-    if (server.hasArg("p")) cmdPresenza(server.arg("p"));
-    if (server.hasArg("on")) cmdPresenzaOn(server.arg("on"));
-    comandoDaMqtt = false;
-    mqForzaPubblica = true;
-    redirectHome();
-  });
-  // diagnostica e settimana in JSON (stessi dati dei topic MQTT "diag" e "settimana")
   server.on("/diag", HTTP_GET, []() {
     JsonDocument d; diagJson(d);
     String s; serializeJson(d, s);
@@ -3283,7 +3092,7 @@ void otaSetup() {
     salvaTutto();
     // libera memoria: chiude le connessioni TLS
     if (mqtt.connected()) mqtt.disconnect();
-    mqClient.stop(); tgReset(); dgClient.stop(); ntfyChiudi();
+    mqClient.stop(); tgReset(); dgClient.stop();
   });
   ArduinoOTA.onProgress([](unsigned int, unsigned int) { esp_task_wdt_reset(); });
   ArduinoOTA.onEnd([]() { Serial.println("[OTA] completato, riavvio"); });
@@ -3320,15 +3129,14 @@ void setup() {
   finestraOn = prefs.getBool("finOn", true);
   prezzo = prefs.getFloat("prezzo", 0.33);
   allarmeMin = prefs.getFloat("allMin", 15.0);
-  ntfySetup();
+  // Fuori casa automatico rimosso dalla r12: cancella i vecchi dati (compreso il canale)
+  for (const char *k : {"ntfyCh", "ntfyId", "fuori", "presOn"}) if (prefs.isKey(k)) prefs.remove(k);
   stufaSpenta = prefs.getBool("spenta", false);
   limiteOn = prefs.getBool("limOn", true);
   sogliaW = prefs.getInt("limSog", 3200);
   rientroW = prefs.getInt("limRie", 2800);
   potNormale = prefs.getInt("potNorm", 90);
   pidOn = prefs.getBool("pidOn", true);
-  fuoriCasa = prefs.getBool("fuori", false);
-  presenzaOn = prefs.getBool("presOn", true);
   if (prefs.isKey("eOggi")) {
     whOggi = prefs.getDouble("eOggi", 0);
     whIeri = prefs.getDouble("eIeri", 0);
@@ -3423,7 +3231,7 @@ void loop() {
     dgRiprovaAlle = 0;
     ciclo();   // nuovo tentativo di lettura del termometro
   }
-  // le operazioni meno importanti (ntfy, controllo versione) aspettano se c'e' una lettura da ripetere
+  // le operazioni meno importanti (controllo versione) aspettano se c'e' una lettura da ripetere
   // o se la memoria e' troppo frammentata: il termometro ha la precedenza
   if (dgPausaSecondarie && millis() - dgPausaSecondarie > 300000UL) dgPausaSecondarie = 0;
   bool secondarieOk = !riavvioAlle && !aggDaFare && !dgRiprovaAlle && !dgPausaSecondarie && ESP.getMaxAllocHeap() >= 40000;
@@ -3449,7 +3257,6 @@ void loop() {
   tyLoop();
   limiteLoop();
   casaPubblicaSeServe();
-  if (secondarieOk) ntfyPoll();
   esp_task_wdt_reset();
   aggLoop();
   esp_task_wdt_reset();
