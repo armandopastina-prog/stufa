@@ -257,7 +257,9 @@ function renderChart(){
  const L=30,R=8,T=8,B=22,x=i=>L+(W-L-R)*i/Math.max(1,n-1),y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
  const line=a=>{let d='',pen=false;a.forEach((v,i)=>{if(v==null){pen=false;return}d+=(pen?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1);pen=true});return d};
  const bw=(W-L-R)/n;let g='';
- (h.sc||[]).forEach((v,i)=>{if(v>0)g+=`<rect x="${(x(i)-bw/2).toFixed(1)}" y="${T}" width="${bw.toFixed(1)}" height="${H-T-B}" fill="#e8743b" opacity="${(0.08+0.3*v).toFixed(2)}"/>`});
+ const pw=h.pw||[],PH=(H-T-B)*0.35;
+ pw.forEach((v,i)=>{if(v>0){const hh=Math.max(1.5,PH*Math.min(1,v/1500));g+=`<rect x="${(x(i)-bw/2+0.5).toFixed(1)}" y="${(H-B-hh).toFixed(1)}" width="${Math.max(1,bw-1).toFixed(1)}" height="${hh.toFixed(1)}" fill="#e8743b" opacity=".55"><title>${v} W</title></rect>`}});
+ (h.sc||[]).forEach((v,i)=>{if(pw[i]!=null)return;if(v>0)g+=`<rect x="${(x(i)-bw/2).toFixed(1)}" y="${T}" width="${bw.toFixed(1)}" height="${H-T-B}" fill="#e8743b" opacity="${(0.08+0.3*v).toFixed(2)}"/>`});
  let ax='';const step=hi-lo>8?2:1;for(let v=lo;v<=hi;v+=step)ax+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".08"/><text x="${L-6}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="currentColor" opacity=".55">${v}°</text>`;
  const t0=h.t0*1000,ps=(h.passo||600)*1000;
  for(let i=0;i<n;i++){const d=new Date(t0+i*ps);if(d.getMinutes()<10&&d.getHours()%(W<420?6:3)===0)ax+=`<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="11" fill="currentColor" opacity=".55">${String(d.getHours()).padStart(2,'0')}:00</text>`}
