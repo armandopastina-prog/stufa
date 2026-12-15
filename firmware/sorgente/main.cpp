@@ -38,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.13-r10"
+#define FW_VERSION "2026.12.15-r11"
 
 WebServer server(80);
 Preferences prefs;
@@ -568,13 +568,27 @@ bool leggiTemperatura() {
 }
 
 // ---------------------------------------------------------------- MILL
+unsigned long millVistaMs = 0;      // ultima risposta vera della Mill (0 = mai dall'avvio)
+unsigned long millSaltaDa = 0;      // ultimo collegamento fallito
+// Con la Mill assente da 3 minuti, dopo un fallimento si aspetta 15 s: ogni tentativo blocca il programma 3-5 s
+bool millDaSaltare() {
+  bool assente = millis() - millVistaMs > 180000UL;
+  return assente && millSaltaDa && millis() - millSaltaDa < 15000UL;
+}
+void millEsito(int rc) {
+  if (rc > 0) { millSaltaDa = 0; if (rc == 200) millVistaMs = millis(); }
+  else { millSaltaDa = millis(); if (!millSaltaDa) millSaltaDa = 1; }
+}
+
 bool millPost(const char *path, const String &json) {
+  if (millDaSaltare()) return false;
   HTTPClient http;
   http.setConnectTimeout(5000);
   http.setTimeout(8000);
   http.begin(String("http://") + MILL_IP + path);
   http.addHeader("Content-Type", "application/json");
   int rc = http.POST(json);
+  millEsito(rc);
   String risposta = rc > 0 ? http.getString() : "";
   http.end();
   // la stufa risponde {"status":"ok"} quando accetta il comando
@@ -589,11 +603,13 @@ bool millPost(const char *path, const String &json) {
 
 // Legge potenza e segnale di controllo della Mill (GET /control-status)
 bool millLeggiStato() {
+  if (millDaSaltare()) return false;
   HTTPClient http;
   http.setConnectTimeout(3000);
   http.setTimeout(4000);
   http.begin(String("http://") + MILL_IP + "/control-status");
   int rc = http.GET();
+  millEsito(rc);
   String risposta = rc == 200 ? http.getString() : "";
   http.end();
   if (rc != 200) { segnalaErrore("Mill", "Mill control-status HTTP " + String(rc), true); return false; }
@@ -760,7 +776,9 @@ void pidPasso(float t, float ob) {
   float p = PID_KP * e, d = -PID_KD * pend;
   float u = p + pidI + d;
   // anti-windup: l'integrale cresce solo se l'uscita non e' gia' al massimo (e scende solo se non e' gia' a zero)
-  if (!((u >= 100 && e > 0) || (u <= 0 && e < 0))) pidI = constrain(pidI + PID_KI * e * dt, 0.0f, 100.0f);
+  // e resta fermo se la Mill non risponde (la potenza calcolata non arriva alla stufa)
+  bool millRisponde = millVistaMs && millis() - millVistaMs < 180000UL;
+  if (millRisponde && !((u >= 100 && e > 0) || (u <= 0 && e < 0))) pidI = constrain(pidI + PID_KI * e * dt, 0.0f, 100.0f);
   u = constrain(p + pidI + d, 0.0f, 100.0f);
   pidUscita = u; pidErr = e;
   int voluto = u < 20 ? 0 : min(100, (int)lroundf(u / 10) * 10);
@@ -1328,20 +1346,22 @@ const long ST_PASSO = 600;
 const int16_t ST_NULLO = INT16_MIN;
 int16_t stTemp[ST_N], stObj[ST_N];   // decimi di grado
 uint8_t stSc[ST_N];                  // percento, 255 = mancante
+uint8_t stPw[ST_N];                  // potenza media della Mill / 10 W, 255 = mancante (Mill non raggiungibile)
 int stInizio = 0, stConta = 0;
 time_t stUltimo = 0;                 // epoch del campione piu' recente
 // periodo in corso
 time_t accSlot = 0;
 float accT = 0, accO = 0;
 int accNT = 0, accNO = 0, accMin = 0, accRisc = 0;
+float accP = 0; int accNP = 0;
 bool mqStoriaDaPubblicare = false;
 
 int stIdx(int k) { return (stInizio + k) % ST_N; }   // k = 0 il piu' vecchio
 
-void stAggiungi(int16_t t, int16_t o, uint8_t sc) {
+void stAggiungi(int16_t t, int16_t o, uint8_t sc, uint8_t pw = 255) {
   int i = (stInizio + stConta) % ST_N;
   if (stConta < ST_N) stConta++; else stInizio = (stInizio + 1) % ST_N;
-  stTemp[i] = t; stObj[i] = o; stSc[i] = sc;
+  stTemp[i] = t; stObj[i] = o; stSc[i] = sc; stPw[i] = pw;
 }
 
 // Chiude il periodo accumulato e lo aggiunge allo storico (riempie di null eventuali buchi).
@@ -1354,7 +1374,7 @@ void stChiudi() {
     else for (long i = 0; i < vuoti; i++) stAggiungi(ST_NULLO, ST_NULLO, 255);
   }
   stAggiungi(accNT ? (int16_t)lroundf(accT / accNT * 10) : ST_NULLO, accNO ? (int16_t)lroundf(accO / accNO * 10) : ST_NULLO,
-             (uint8_t)lroundf(accRisc * 100.0f / accMin));
+             (uint8_t)lroundf(accRisc * 100.0f / accMin), accNP ? (uint8_t)min(lroundf(accP / accNP / 10), 254L) : 255);
   stUltimo = accSlot;
   mqStoriaDaPubblicare = true;
 }
@@ -1380,6 +1400,12 @@ void storiaScrivi(Print &o) {
     if (k) o.print(',');
     uint8_t v = stSc[stIdx(k)];
     if (v == 255) o.print("null"); else o.print(v / 100.0, 2);
+  }
+  o.print("],\"pw\":[");   // potenza media in W
+  for (int k = 0; k < stConta; k++) {
+    if (k) o.print(',');
+    uint8_t v = stPw[stIdx(k)];
+    if (v == 255) o.print("null"); else o.print((int)v * 10);
   }
   o.print("]}");
 }
@@ -1854,12 +1880,18 @@ struct StoriaSalvata {
 const uint16_t STORIA_VER = 1;
 bool stCaricato = false;     // lo storico salvato e' stato ricaricato (serve l'ora esatta)
 StoriaSalvata stBuf;         // statico: niente 700 byte sullo stack
+// potenza in una chiave a parte: cosi' lo storico salvato dalle versioni precedenti resta valido
+struct StoriaPotenza { int64_t ultimo; uint16_t conta; uint8_t pw[ST_N]; };
+StoriaPotenza stBufP;
 
 void storiaSalva() {
   if (!stCaricato) return;   // non sovrascrivere lo storico salvato prima di averlo ricaricato
   stBuf.ver = STORIA_VER; stBuf.conta = stConta; stBuf.ultimo = stUltimo;
   for (int k = 0; k < stConta; k++) { int i = stIdx(k); stBuf.temp[k] = stTemp[i]; stBuf.obj[k] = stObj[i]; stBuf.sc[k] = stSc[i]; }
   prefs.putBytes("storia", &stBuf, sizeof(stBuf));
+  stBufP.ultimo = stUltimo; stBufP.conta = stConta;
+  for (int k = 0; k < stConta; k++) stBufP.pw[k] = stPw[stIdx(k)];
+  prefs.putBytes("storiaP", &stBufP, sizeof(stBufP));
 }
 
 // Tiene solo i campioni delle ultime 24 ore; i buchi fino ad adesso li riempie stChiudi() con null.
@@ -1868,11 +1900,13 @@ void storiaCarica(time_t adesso) {
   if (!prefs.isKey("storia") || prefs.getBytes("storia", &stBuf, sizeof(stBuf)) != sizeof(stBuf) || stBuf.ver != STORIA_VER ||
       stBuf.conta > ST_N || stBuf.conta == 0)
     return;
+  bool conPw = prefs.isKey("storiaP") && prefs.getBytes("storiaP", &stBufP, sizeof(stBufP)) == sizeof(stBufP) &&
+               stBufP.ultimo == stBuf.ultimo && stBufP.conta == stBuf.conta;
   int tenuti = 0;
   for (int k = 0; k < stBuf.conta; k++) {
     time_t tk = (time_t)(stBuf.ultimo - (int64_t)(stBuf.conta - 1 - k) * ST_PASSO);
     if (tk <= adesso - 86400 || tk > adesso) continue;
-    stAggiungi(stBuf.temp[k], stBuf.obj[k], stBuf.sc[k]);
+    stAggiungi(stBuf.temp[k], stBuf.obj[k], stBuf.sc[k], conPw ? stBufP.pw[k] : 255);
     tenuti++;
   }
   if (tenuti) { stUltimo = (time_t)stBuf.ultimo; mqStoriaDaPubblicare = true; }
@@ -1895,6 +1929,31 @@ void finestraFine(const char *motivo) {
   tgAvvisa("Finestra: fine della pausa (" + (isnan(tempStanza) ? String("--") : String(tempStanza, 1)) +
            " °C), la stufa riprende il controllo normale.");
   ultimoPoll = 0;
+}
+
+// Mill assente: dopo 5 minuti avviso e nuova connessione Wi-Fi; dopo 10 minuti un riavvio, ma solo se l'ESP32 e' acceso
+// da almeno 6 ore: se il guasto e' nella rete di casa riavviare di continuo non serve.
+void riavvioDiSicurezza(const String &causa);
+void millControllo() {
+  static bool ricollegato = false, riavvioValutato = false;
+  unsigned long da = millis() - millVistaMs;   // mai vista: conta dall'avvio
+  if (millVistaMs && da < 120000UL) {
+    if (millAvvisato) tgAvvisa("Stufa Mill di nuovo raggiungibile: torno a comandarla.");
+    if (millAvvisato || ricollegato) { millConfigOk = false; ultimoInvioMill = millis() - 600000UL; ultimoPoll = 0; }   // rilegge la potenza e rimanda l'obiettivo
+    millAvvisato = ricollegato = riavvioValutato = false;
+    return;
+  }
+  if (da < 300000UL) return;
+  if (!millAvvisato) {
+    millAvvisato = true;
+    tgAvvisa("Attenzione: non riesco a comandare la stufa Mill da 5 minuti. Resta sull'ultimo comando ricevuto. Provo a ricollegare il Wi-Fi.");
+  }
+  if (!ricollegato) { ricollegato = true; Serial.println("[MILL] assente: ricollego il Wi-Fi"); WiFi.reconnect(); return; }
+  if (da >= 600000UL && !riavvioValutato) {
+    riavvioValutato = true;
+    if (millis() > 6UL * 3600000UL) riavvioDiSicurezza("stufa Mill non raggiungibile da 10 minuti");
+    else tgAvvisa("La stufa Mill ancora non risponde. Se il termometro funziona, controlla il router: gli apparecchi Wi-Fi potrebbero non vedersi tra loro.");
+  }
 }
 
 void campiona() {
@@ -1927,7 +1986,7 @@ void campiona() {
   bool inPausa = stato == RIPOSO || stato == FINESTRA;
   float w = 0;
   if (ok && !inPausa)
-    w = segnaleMill >= 0 ? potenzaMill * segnaleMill / 100.0f : (millAccesa || stato == RISCALDA) ? potenzaMill : 0;
+    w = potenzaMill;   // current_power e' gia' la potenza effettiva (750 W al 50 %): non va moltiplicata per il segnale
   potenzaUtile = w;
   if (ok) {
     if (millUltimaMisura) {
@@ -1963,8 +2022,9 @@ void campiona() {
     time_t slot = adesso - adesso % ST_PASSO;
     if (slot != accSlot) {
       stChiudi();
-      accSlot = slot; accT = accO = 0; accNT = accNO = accMin = accRisc = 0;
+      accSlot = slot; accT = accO = 0; accNT = accNO = accMin = accRisc = 0; accP = 0; accNP = 0;
     }
+    if (ok) { accP += w; accNP++; }
     accMin++;
     if (stato == RISCALDA) accRisc++;
     if (fresca) { accT += tempStanza; accNT++; }
@@ -1982,14 +2042,7 @@ void campiona() {
     freddoDa = 0;
     if (freddoAvvisato && tempStanza >= allarmeMin + 1.0f) freddoAvvisato = false;
   }
-  if (!millAvvisato && millis() - millUltimoOk > 10 * 60000UL) {
-    millAvvisato = true;
-    tgAvvisa("Attenzione: la stufa Mill non risponde da più di 10 minuti" +
-             (erroreParte == "Mill" && ultimoErrore.length() ? " (" + ultimoErrore + ")." : String(".")));
-  } else if (millAvvisato && millis() - millUltimoOk < 120000UL) {
-    millAvvisato = false;
-    tgAvvisa("Stufa di nuovo raggiungibile.");
-  }
+  millControllo();
   // se il controllo automatico e' acceso ed e' gia' partito l'avviso della modalita' sicura, non lo ripete
   if (!token.isEmpty()) {
     // avviso solo dopo 10 minuti di fila senza nessuna lettura riuscita, e al massimo uno all'ora
@@ -2045,7 +2098,7 @@ const char *motivoReset() {
 }
 
 // ---------------------------------------------------------------- DIAGNOSTICA
-bool millOk() { return millUltimoOk && millis() - millUltimoOk < 180000UL; }
+bool millOk() { return millVistaMs && millis() - millVistaMs < 180000UL; }
 bool dirigeraOk() { return dgUltimoOk && millis() - dgUltimoOk < max(180000UL, POLL_SECONDI * 3000UL); }
 String ultimoErroreTesto() { return ultimoErrore.length() ? erroreParte + ": " + ultimoErrore : String(); }
 unsigned long ultimoErroreEta() { return ultimoErrore.length() ? (millis() - erroreMs) / 1000UL : 0; }
@@ -2059,6 +2112,7 @@ void diagJson(JsonDocument &d) {
   d["heap_min"] = ESP.getMinFreeHeap();
   d["reset"] = motivoReset();
   d["mill_ok"] = millOk();
+  d["mill_assente_s"] = millOk() ? 0UL : (millis() - millVistaMs) / 1000UL;
   d["heap_max_block"] = ESP.getMaxAllocHeap();
   d["dirigera_ok"] = dirigeraOk();
   dgAzzeraSeNuovoGiorno();
@@ -2430,7 +2484,7 @@ void ntfyPoll() {
   String since = ntfyPrimo || ntfyUltimoId.isEmpty() ? String("5m") : ntfyUltimoId;
   // client nuovo a ogni controllo: un client riusato dopo un errore TLS puo' restare bloccato
   // ("Memory allocation failed" per sempre); a fine funzione viene distrutto e la memoria liberata
-  if (ESP.getMaxAllocHeap() < 60000) tgReset();   // memoria per l'handshake; Telegram si ricollega da solo
+  tgReset(); dgClient.stop();   // una sola connessione TLS secondaria alla volta: Telegram e hub si ricollegano da soli
   WiFiClientSecure c;
   HTTPClient http;
   c.setCACert(CA_NTFY);
@@ -2642,7 +2696,9 @@ void tyRicevi() {
 void tyLoop() {
   if (tyId.isEmpty() || tyKey.length() != 16 || tyIp.isEmpty()) { tyStato = "non configurato"; return; }
   if (tyFase == 0) {
-    if (tyUltimoTentativo && millis() - tyUltimoTentativo < 15000UL) return;
+    // assente da oltre 2 minuti: un tentativo al minuto (ogni tentativo blocca fino a 2 s)
+    unsigned long attesa = casaValida() || (!casaMs && millis() < 120000UL) ? 15000UL : 60000UL;
+    if (tyUltimoTentativo && millis() - tyUltimoTentativo < attesa) return;
     tyUltimoTentativo = millis();
     if (!tyC.connect(tyIp.c_str(), 6668, 2000)) { tyStato = "non raggiungibile"; return; }
     tyC.setNoDelay(true);
@@ -2678,9 +2734,11 @@ void limiteLoop() {
   int stufaRid = stufaW * LIM_RIDOTTA / max(potNormale, 10);   // potenza a potenza ridotta
   bool vaNormale = !casaValida() || !limiteOn;
   // misuratore assente da 2 minuti: funzione sospesa, la stufa continua normalmente (avviso una volta)
-  if (!casaValida() && casaMs && !tyAvvisatoGiu && limiteOn) {
+  // anche se non ha mai risposto dall'avvio (dopo 5 minuti)
+  bool tyConfigurato = tyId.length() && tyKey.length() == 16 && tyIp.length();
+  if (!casaValida() && (casaMs || (tyConfigurato && millis() > 300000UL)) && !tyAvvisatoGiu && limiteOn) {
     tyAvvisatoGiu = true;
-    tgAvvisa("Misuratore di potenza della casa non raggiungibile da 2 minuti: limite sospeso, la stufa funziona normalmente.");
+    tgAvvisa("Attenzione: il misuratore della casa non risponde. Il limite dei consumi è sospeso finché non torna.");
   }
   if (casaValida() && tyAvvisatoGiu) { tyAvvisatoGiu = false; if (limiteOn) tgAvvisa("Misuratore di potenza di nuovo raggiungibile: limite attivo."); }
   if (vaNormale) {
