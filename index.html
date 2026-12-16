@@ -250,7 +250,8 @@ function renderChart(){
  const sv=$('chart');let h=null;try{h=JSON.parse(st.storia||'null')}catch(e){}
  const W=sv.clientWidth||320,H=sv.clientHeight||220;
  if(!h||!h.temp||!h.temp.length){sv.innerHTML=`<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="currentColor" opacity=".5" font-size="14">Lo storico si riempie ogni 10 minuti</text>`;return}
- const n=h.temp.length,vals=[...h.temp,...h.obj].filter(v=>v!=null);
+ const n=h.temp.length,vals=[...h.temp,...(h.obj||[])].filter(v=>v!=null);
+ if(!vals.length){sv.innerHTML=`<text x="${W/2}" y="${H/2}" text-anchor="middle" fill="currentColor" opacity=".5" font-size="14">Nessuna temperatura registrata nelle ultime ore</text>`;return}
  let lo=Math.floor(Math.min(...vals)-1),hi=Math.ceil(Math.max(...vals)+1);if(hi-lo<4){hi=lo+4}
  const L=30,R=8,T=8,B=22,x=i=>L+(W-L-R)*i/Math.max(1,n-1),y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));
  const line=a=>{let d='',pen=false;a.forEach((v,i)=>{if(v==null){pen=false;return}d+=(pen?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1);pen=true});return d};
@@ -261,7 +262,7 @@ function renderChart(){
  let ax='';const step=hi-lo>8?2:1;for(let v=lo;v<=hi;v+=step)ax+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".08"/><text x="${L-6}" y="${y(v)+4}" text-anchor="end" font-size="11" fill="currentColor" opacity=".55">${v}°</text>`;
  const t0=h.t0*1000,ps=(h.passo||600)*1000;
  for(let i=0;i<n;i++){const d=new Date(t0+i*ps);if(d.getMinutes()<10&&d.getHours()%(W<420?6:3)===0)ax+=`<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="11" fill="currentColor" opacity=".55">${String(d.getHours()).padStart(2,'0')}:00</text>`}
- sv.innerHTML=ax+g+`<path d="${line(h.obj)}" fill="none" stroke="var(--olive2)" stroke-width="2" stroke-dasharray="5 4"/><path d="${line(h.temp)}" fill="none" stroke="var(--c)" stroke-width="2.5" stroke-linejoin="round"/>`;
+ sv.innerHTML=ax+g+`<path d="${line(h.obj||[])}" fill="none" stroke="var(--olive2)" stroke-width="2" stroke-dasharray="5 4"/><path d="${line(h.temp)}" fill="none" stroke="var(--c)" stroke-width="2.5" stroke-linejoin="round"/>`;
 }
 const chartRO=new ResizeObserver(()=>{if(!$('vStor').hidden)renderChart()});chartRO.observe($('chart'));
 function render(){
@@ -283,7 +284,7 @@ function render(){
  if(ae!==$('antig')&&st.antigelo)$('antig').value=st.antigelo;
  if(ae!==$('allMin')&&st.allarme_min)$('allMin').value=st.allarme_min;
  if(ae!==$('prezzo')){let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}if(c.prezzo!=null)$('prezzo').value=c.prezzo}
- $('swAnt').checked=st.anticipo!=='off';$('swFin').checked=st.finestra_on!=='off';
+ swSet('swAnt',st.anticipo,st.anticipo!=='off');swSet('swFin',st.finestra_on,st.finestra_on!=='off');
  $('antTxt').textContent=st.velocita?`La stanza si scalda di circa ${fmt(num(st.velocita))} °C all'ora`:'La stanza è già calda all\'inizio della fascia';
  $('finTxt').textContent=st.finestra==='1'?'Finestra aperta rilevata: stufa in pausa':'Pausa di 20 minuti se la temperatura crolla';
  let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}
@@ -296,28 +297,32 @@ function render(){
 }
 function dur(s){s=+s||0;const d=Math.floor(s/86400),h=Math.floor(s%86400/3600),m=Math.floor(s%3600/60);return d?`${d} g ${h} h`:h?`${h} h ${m} min`:`${m} min`}
 function verCmp(a,b){const p=v=>String(v).match(/\d+/g)?.map(Number)||[];const x=p(a),y=p(b);for(let i=0;i<Math.max(x.length,y.length);i++){const d=(x[i]||0)-(y[i]||0);if(d)return d}return 0}
+function swSet(id,raw,on){const e=$(id),known=raw!==undefined&&raw!==null&&raw!=='';e.disabled=!known;e.closest('.sw').style.opacity=known?'':'.4';if(known)e.checked=on;else e.checked=false}
 function renderLim(){
  let l={};try{l=JSON.parse(st.limite||'{}')}catch(e){}
  const w=num(st.casa_w);$('casaW').textContent=w==null?'--':Math.round(w)+' W';
- $('swLim').checked=l.attivo!==0&&l.attivo!=='0';
+ swSet('swLim',l.attivo,l.attivo!==0&&l.attivo!=='0');
  const ae=document.activeElement;
  if(ae!==$('sogW')&&l.soglia_w!=null)$('sogW').value=l.soglia_w;
  if(ae!==$('rieW')&&l.rientro_w!=null)$('rieW').value=l.rientro_w;
  const off=l.attivo==0||l.attivo==='0',da=l.da?' (dalle '+l.da+')':'';
  $('limTxt').textContent=off?'Disattivato':(l.stato==='pausa'||l.in_pausa==1)?'Stufa in pausa: la casa consuma troppo'+da:l.stato==='ridotta'?'Stufa ridotta al '+(l.potenza_pct??50)+'%: la casa consuma molto'+da:'Prima riduce la stufa, poi la mette in pausa';
- const sw=num(st.stufa_w);$('stufaW').textContent=sw==null?'--':Math.round(sw)+' W'+(l.potenza_pct!=null?' · max '+l.potenza_pct+'%':'');
- if(ae!==$('potP')&&l.potenza_normale_pct!=null)$('potP').value=l.potenza_normale_pct;
+ let dg={};try{dg=JSON.parse(st.diag||'{}')}catch(e){}
  let pd={};try{pd=JSON.parse(st.pid||'{}')}catch(e){}
- $('swPid').checked=pd.attivo!==0&&pd.attivo!=='0';
+ const cand=[dg.mill_potenza_pct,(pd.attivo!=0&&pd.in_uso!=0&&pd.potenza_pct>0)?pd.potenza_pct:null,l.potenza_pct].filter(v=>v!=null&&v>=0);
+ const eff=dg.mill_potenza_pct!=null?dg.mill_potenza_pct:(cand.length?Math.min(...cand):null);
+ const sw=num(st.stufa_w);$('stufaW').textContent=(sw==null?'--':Math.round(sw)+' W')+(eff!=null?' · al '+eff+'%':'');
+ if(ae!==$('potP')&&l.potenza_normale_pct!=null)$('potP').value=l.potenza_normale_pct;
+ swSet('swPid',pd.attivo,pd.attivo!==0&&pd.attivo!=='0');
  $('pidP').textContent=pd.potenza_pct==null||pd.potenza_pct<0?'--':pd.potenza_pct==0?'Pausa':pd.potenza_pct+' %';
  $('pidTxt').textContent=(pd.attivo==0||pd.attivo==='0')?'Spenta: la stufa si accende e si spegne a piena potenza':pd.in_uso==0?'In attesa (finestra aperta, modalità sicura o controllo spento)':'Dosa la potenza per tenere la stanza in temperatura';
- $('swBlk').checked=st.blocco==='1';$('blkTxt').textContent=st.blocco==='1'?'Tasti della stufa bloccati':'Tasti della stufa liberi';
+ swSet('swBlk',st.blocco==='1'||st.blocco==='0'?st.blocco:undefined,st.blocco==='1');$('blkTxt').textContent=st.blocco==='1'?'Tasti della stufa bloccati':'Tasti della stufa liberi';
  const c=$('cHum');if(w!=null){c.hidden=false;c.textContent=(num(st.umidita)!=null?'Umidità '+Math.round(num(st.umidita))+'% · ':'')+'Casa '+(w/1000).toFixed(1).replace('.',',')+' kW'}
 }
 function renderSys(){
  let d=null;try{d=JSON.parse(st.diag||'null')}catch(e){}
  if(d){const ok=v=>v?'ok':'non risponde',sig=r=>r==null?'--':r+' dBm ('+(r>-60?'ottimo':r>-70?'buono':r>-80?'debole':'scarso')+')';
-  const rows=[['Versione',d.ver],['Acceso da',dur(d.uptime_s)],['Ultimo riavvio',d.reset],['Segnale Wi-Fi',sig(d.rssi)],['Indirizzo',d.ip],['Stufa Mill',ok(d.mill_ok)],['DIRIGERA',ok(d.dirigera_ok)],['Memoria libera',d.heap_free!=null?Math.round(d.heap_free/1024)+' KB (min '+Math.round((d.heap_min||0)/1024)+' KB)':'--'],['Riconnessioni MQTT',d.mqtt_reconnects],['Ultimo errore',d.last_err?d.last_err+(d.last_err_age_s!=null?' ('+dur(d.last_err_age_s)+' fa)':''):'nessuno']];
+  const rows=[['Versione',d.ver],['Acceso da',dur(d.uptime_s)],['Ultimo riavvio',d.reset],['Segnale Wi-Fi',sig(d.rssi)],['Indirizzo',d.ip],['Stufa Mill',d.mill_assente_s>0?'non risponde da '+dur(d.mill_assente_s):ok(d.mill_ok)],['Termometro usato',d.fonte_temp==='mill'?'sonda della stufa (riserva)':d.fonte_temp?'TIMMERFLOTTE':'--'],['Misuratore casa',(()=>{let l={};try{l=JSON.parse(st.limite||'{}')}catch(e){}return l.misuratore||'--'})()],['DIRIGERA',ok(d.dirigera_ok)],['Memoria libera',d.heap_free!=null?Math.round(d.heap_free/1024)+' KB (min '+Math.round((d.heap_min||0)/1024)+' KB)':'--'],['Riconnessioni MQTT',d.mqtt_reconnects],['Ultimo errore',d.last_err?d.last_err+(d.last_err_age_s!=null?' ('+dur(d.last_err_age_s)+' fa)':''):'nessuno']];
   $('diag').innerHTML=rows.map(([k,v])=>`<div class="r" style="min-height:30px"><small>${k}</small><span>${esc(v??'--')}</span></div>`).join('')}
  let u=null;try{u=JSON.parse(st.aggiornamento||'null')}catch(e){}
  if(u){const nuova=u.ver_disponibile&&u.ver_installata&&verCmp(u.ver_disponibile,u.ver_installata)>0;
@@ -329,7 +334,8 @@ function renderSys(){
   $('wT').textContent=`Stufa accesa ${w.ore_scalda!=null?(+w.ore_scalda).toFixed(1).replace('.',','):'--'} h · media ${t(w.t_media)} · min ${t(w.t_min)} · max ${t(w.t_max)}. Resoconto su Telegram ogni domenica alle 20.`}
 }
 function setConn(cls,txt){const c=$('conn');c.className='dot '+cls;c.lastElementChild.textContent=txt}
-function pub(t,v){if(!cli||!cli.connected){toast('Non collegato');return}cli.publish(base+'/'+t,String(v));}
+function pub(t,v){if(!cli||!cli.connected){toast('Non collegato');return false}cli.publish(base+'/'+t,String(v));return true}
+function swPub(id,topic,msgOn,msgOff){$(id).addEventListener('change',()=>{const e=$(id),on=e.checked;if(!pub(topic,on?'on':'off')){e.checked=!on;return}if(msgOn)toast(on?msgOn:msgOff)})}
 
 function connect(cfg){
  if(cli){cli.end(true);cli=null}
@@ -440,12 +446,12 @@ $('bVac').addEventListener('click',()=>{const on=st.vacanza&&st.vacanza!=='off';
 $('antig').addEventListener('change',()=>{const v=+$('antig').value;if(v>=5&&v<=15)pub('set/antigelo',v.toFixed(1))});
 $('allMin').addEventListener('change',()=>{const v=+$('allMin').value;if(v>=5&&v<=25)pub('set/allarme_min',v.toFixed(1))});
 $('prezzo').addEventListener('change',()=>{const v=+$('prezzo').value;if(v>=0&&v<=2)pub('set/prezzo',v.toFixed(2))});
-$('swAnt').addEventListener('change',()=>pub('set/anticipo',$('swAnt').checked?'on':'off'));
-$('swFin').addEventListener('change',()=>pub('set/finestra_on',$('swFin').checked?'on':'off'));
+swPub('swAnt','set/anticipo');
+swPub('swFin','set/finestra_on');
 $('potP').addEventListener('change',()=>{const v=Math.round(+$('potP').value);if(v>=20&&v<=100){pub('set/potenza_pct',String(v));toast('Potenza normale: '+v+'%')}});
-$('swPid').addEventListener('change',()=>{const on=$('swPid').checked;pub('set/pid',on?'on':'off');toast(on?'Regolazione dolce attivata':'Torna ad acceso/spento')});
-$('swBlk').addEventListener('change',()=>{const on=$('swBlk').checked;pub('set/blocco',on?'on':'off');toast(on?'Blocco bambini attivato':'Blocco bambini tolto')});
-$('swLim').addEventListener('change',()=>pub('set/limite_on',$('swLim').checked?'on':'off'));
+swPub('swPid','set/pid','Regolazione dolce attivata','Torna ad acceso/spento');
+swPub('swBlk','set/blocco','Blocco bambini attivato','Blocco bambini tolto');
+swPub('swLim','set/limite_on');
 function limCur(){let l={};try{l=JSON.parse(st.limite||'{}')}catch(e){}return l}
 $('sogW').addEventListener('change',()=>{const v=Math.round(+$('sogW').value),l=limCur(),r=+l.rientro_w||0;
  if(!(v>=1000&&v<=6000)){toast('Soglia tra 1000 e 6000 W');if(l.soglia_w!=null)$('sogW').value=l.soglia_w;return}
