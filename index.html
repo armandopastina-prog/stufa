@@ -198,7 +198,7 @@ input[type=number].sm{width:6em}
  <div class="bar sbar"><button class="btn ghost" id="sDel">Elimina</button><button class="btn ghost" id="sX">Annulla</button><button class="btn" id="sCan">Fatto</button></div></dialog>
 <div class="toast" id="toast" role="status"></div>
 
-<script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
+<script src="mqtt.min.js"></script>
 <script>
 {
 const ICON={
@@ -399,7 +399,7 @@ function readT(){sIni=wGet(W.Ih)*60+wGet(W.Im);const fh=wGet(W.Fh);sFin=fh>=24?1
 Object.values(W).forEach(el=>el.addEventListener('click',e=>{const d=e.target.closest('div');if(!d||d===el||d.classList.contains('pad'))return;const i=[...el.children].indexOf(d)-1;el.scrollTo({top:i*RH,behavior:'smooth'})}));
 function pickMark(){[...$('sPick').children].forEach(c=>c.style.outline=c.dataset.k===sKind?'2px solid var(--olive)':'')}
 $('grid').addEventListener('click',e=>{const b=e.target.closest('.slot');if(!b)return;ensureDraft();const d=+b.dataset.d;
- if(b.classList.contains('add')){edit={d,i:-1};const e0=parse(draft[d]).length===0;sIni=e0?0:12*60;sFin=e0?1440:14*60;sKind='C';$('sDel').hidden=true}
+ if(b.classList.contains('add')){if(parse(draft[d]).length>=MAXF){toast('Massimo '+MAXF+' fasce al giorno');return}edit={d,i:-1};const e0=parse(draft[d]).length===0;sIni=e0?0:12*60;sFin=e0?1440:14*60;sKind='C';$('sDel').hidden=true}
  else{const f=fasce(d,true),x=f[+b.dataset.i];edit={d,i:+b.dataset.i};sIni=mi(x.h);sFin=x.e==='00:00'?1440:mi(x.e);sKind=x.k;edit.o={s:sIni,e:sFin};$('sDel').hidden=false}
  $('sTit').textContent=GG[d]+(edit.i<0?' · nuova fascia':' · fascia');pickMark();$('dlgS').showModal();showT();requestAnimationFrame(showT)});
 function updSlot(fn){const a=parse(draft[edit.d]).sort((x,y)=>x.h<y.h?-1:1);fn(a);draft[edit.d]=ser(a);renderGrid()}
@@ -427,7 +427,13 @@ $('bUndo').addEventListener('click',()=>{draft=null;renderGrid()});
 function fixDays(arr){const P=arr.map(p=>parse(p).sort((x,y)=>x.h<y.h?-1:1));if(P.every(a=>!a.length))return null;
  for(let d=0;d<7;d++){if(P[d].length&&P[d][0].h==='00:00')continue;let k=null;for(let j=1;j<=7&&!k;j++){const q=P[(d-j+7)%7];if(q.length)k=q[q.length-1].k}P[d].unshift({h:'00:00',k})}
  return P.map(ser)}
-$('bSave').addEventListener('click',()=>{if(!draft)return;const f=fixDays(draft);if(!f){toast('Aggiungi almeno una fascia con +');return}pub('set/programma',JSON.stringify(f));toast('Programma inviato')});
+const MAXF=10;
+$('bSave').addEventListener('click',()=>{if(!draft)return;const f=fixDays(draft);if(!f){toast('Aggiungi almeno una fascia con +');return}
+ const tanti=f.map((p,d)=>parse(p).length>MAXF?GG[d]:null).filter(Boolean);
+ if(tanti.length){toast(tanti.join(', ')+': massimo '+MAXF+' fasce al giorno');return}
+ const js=JSON.stringify(f);if(js.length>1200){toast('Programma troppo lungo: togli qualche fascia');return}
+ if(!cli||!cli.connected){toast('Non collegato');return}
+ pub('set/programma',js);draft=f;renderGrid();toast('Programma inviato')});
 // impostazioni
 $('bVac').addEventListener('click',()=>{const on=st.vacanza&&st.vacanza!=='off';if(on){pub('set/vacanza','off');return}
  const v=$('vacData').value;if(!v){toast('Scegli prima l\'ultimo giorno di vacanza');$('vacData').focus();return}pub('set/vacanza',v)});
@@ -440,8 +446,15 @@ $('potP').addEventListener('change',()=>{const v=Math.round(+$('potP').value);if
 $('swPid').addEventListener('change',()=>{const on=$('swPid').checked;pub('set/pid',on?'on':'off');toast(on?'Regolazione dolce attivata':'Torna ad acceso/spento')});
 $('swBlk').addEventListener('change',()=>{const on=$('swBlk').checked;pub('set/blocco',on?'on':'off');toast(on?'Blocco bambini attivato':'Blocco bambini tolto')});
 $('swLim').addEventListener('change',()=>pub('set/limite_on',$('swLim').checked?'on':'off'));
-$('sogW').addEventListener('change',()=>{const v=Math.round(+$('sogW').value);if(v>=1000){pub('set/soglia_w',String(v));toast('Soglia: '+v+' W')}});
-$('rieW').addEventListener('change',()=>{const v=Math.round(+$('rieW').value);if(v>=500){pub('set/rientro_w',String(v));toast('Rientro: '+v+' W')}});
+function limCur(){let l={};try{l=JSON.parse(st.limite||'{}')}catch(e){}return l}
+$('sogW').addEventListener('change',()=>{const v=Math.round(+$('sogW').value),l=limCur(),r=+l.rientro_w||0;
+ if(!(v>=1000&&v<=6000)){toast('Soglia tra 1000 e 6000 W');if(l.soglia_w!=null)$('sogW').value=l.soglia_w;return}
+ if(r&&r>v-200){toast('La soglia deve stare almeno 200 W sopra il rientro ('+r+' W)');if(l.soglia_w!=null)$('sogW').value=l.soglia_w;return}
+ pub('set/soglia_w',String(v));toast('Soglia: '+v+' W')});
+$('rieW').addEventListener('change',()=>{const v=Math.round(+$('rieW').value),l=limCur(),sg=+l.soglia_w||3200;
+ if(!(v>=500&&v<=6000)){toast('Rientro tra 500 e 6000 W');if(l.rientro_w!=null)$('rieW').value=l.rientro_w;return}
+ if(v>sg-200){toast('Il rientro deve stare almeno 200 W sotto la soglia ('+sg+' W)');if(l.rientro_w!=null)$('rieW').value=l.rientro_w;return}
+ pub('set/rientro_w',String(v));toast('Rientro: '+v+' W')});
 
 {const t=new Date();$('vacData').min=t.getFullYear()+'-'+String(t.getMonth()+1).padStart(2,'0')+'-'+String(t.getDate()).padStart(2,'0')}
 render();connect(cfg);
