@@ -99,7 +99,8 @@ input[type=number].sm{width:6em}
 .bar.dirty #bCopy{display:none}
 .fig{position:relative;height:220px;margin-top:8px}.fig svg{position:absolute;inset:0;width:100%;height:100%}
 .leg{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;color:var(--mute);margin-top:6px}.leg i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
-.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:var(--bg);border-radius:14px;padding:10px 12px}.kpi b{display:block;font-size:24px;font-weight:500}
+.kpi .cmp{display:block;font-style:normal;font-size:12px;margin-top:2px;color:var(--mute)}.kpi .cmp.su{color:#c2552d}.kpi .cmp.giu{color:#5d8f3a}
+.kpi{display:grid;grid-template-columns:1fr 1fr;gap:10px}.kpi div{background:var(--bg);border-radius:14px;padding:10px 12px}.kpi b{display:block;font-size:21px;font-weight:500;white-space:nowrap}
 .chip.warn{color:#2f6f9e}
 [hidden]{display:none!important}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -145,8 +146,17 @@ input[type=number].sm{width:6em}
    <div class="card"><h3>Ultime 24 ore</h3>
     <div class="fig"><svg id="chart" role="img" aria-label="Grafico della temperatura nelle ultime 24 ore"></svg></div>
     <div class="leg"><span><i style="background:var(--c)"></i>Stanza</span><span><i style="background:var(--olive2)"></i>Voluta</span><span><i style="background:#e8743b;opacity:.35;height:10px"></i>Stufa accesa</span></div></div>
-   <div class="card"><h3>Consumi</h3><div class="kpi"><div><small>Oggi</small><b id="kOggi">--</b><small id="eOggi"></small></div><div><small>Ieri</small><b id="kIeri">--</b><small id="eIeri"></small></div></div>
+   <div class="card"><h3>Consumi</h3><div class="kpi">
+     <div><small>Oggi</small><b id="kOggi">--</b><small id="eOggi"></small><em class="cmp" id="cOggi"></em></div>
+     <div><small>Ieri</small><b id="kIeri">--</b><small id="eIeri"></small><em class="cmp" id="cIeri"></em></div>
+     <div><small>Settimana</small><b id="kSett">--</b><small id="eSett"></small><em class="cmp" id="cSett"></em></div>
+     <div><small>Mese</small><b id="kMese">--</b><small id="eMese"></small><em class="cmp" id="cMese"></em></div></div>
+    <p class="note" id="stima" style="margin:10px 0 0"></p>
     <div class="r" style="margin-top:8px"><small>Prezzo energia</small><span><input type="number" class="sm" id="prezzo" step="0.01" min="0" max="2" aria-label="Prezzo per kWh"> €/kWh</span></div></div>
+   <div class="card"><h3 id="gTit">Ultimi 30 giorni</h3><small id="gSub">Tocca una barra per vedere le ore</small>
+    <div class="fig" style="height:170px"><svg id="gChart" role="img" aria-label="Consumo per giorno"></svg></div>
+    <div id="oBox" hidden><div class="r" style="min-height:30px"><b id="oTit" style="font-size:15px"></b><button class="btn ghost" id="oX" style="padding:4px 12px">Chiudi</button></div>
+    <div class="fig" style="height:150px"><svg id="oChart" role="img" aria-label="Consumo per ora"></svg></div></div></div>
    <div class="card"><h3>Questa settimana</h3><div class="kpi"><div><small>Consumo</small><b id="wK">--</b><small id="wE"></small></div><div><small>Settimana scorsa</small><b id="wPK">--</b><small id="wPE"></small></div></div>
     <p class="note" id="wT" style="margin:8px 0 0"></p></div>
   </section>
@@ -246,6 +256,56 @@ function renderGrid(){
  const dirty=!!draft&&JSON.stringify(draft)!==JSON.stringify(st.programma);
  $('bSave').disabled=!dirty;$('bUndo').disabled=!dirty;$('pBar').classList.toggle('dirty',dirty);
 }
+// ---- consumi per giorno / ora ----
+let selDay=null;
+const dAdd=(iso,n)=>{const d=new Date(iso+'T12:00:00');d.setDate(d.getDate()+n);return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0')};
+const dLbl=iso=>{const d=new Date(iso+'T12:00:00');return ['Dom','Lun','Mar','Mer','Gio','Ven','Sab'][d.getDay()]+' '+d.getDate()+'/'+(d.getMonth()+1)};
+function cg(){let g=null;try{g=JSON.parse(st.consumi_giorni||'null')}catch(e){}if(!g||!g.t0||!g.kwh)return null;
+ const days=g.kwh.map((k,i)=>({d:dAdd(g.t0,i),k:k==null?null:+k,e:g.eur&&g.eur[i]!=null?+g.eur[i]:(k==null?null:+k*(+g.prezzo||0))}));return {days,prezzo:+g.prezzo||0}}
+function somma(days,from,to){let k=0,e=0,n=0;days.forEach(x=>{if(x.d>=from&&x.d<=to&&x.k!=null){k+=x.k;e+=x.e||0;n++}});return n?{k,e,n}:null}
+function cmpTxt(id,cur,prev,lbl){const el=$(id);el.className='cmp';if(!cur||!prev||!(prev.k>0)){el.textContent='';return}
+ const p=Math.round((cur.k-prev.k)/prev.k*100);if(Math.abs(p)<3){el.textContent='≈ '+lbl;return}
+ el.classList.add(p>0?'su':'giu');el.textContent=(p>0?'▲ +':'▼ ')+p+'% '+lbl}
+function renderCons(){
+ const G=cg();if(!G)return;const D=G.days,today=D[D.length-1].d,kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €';
+ const get=d=>D.find(x=>x.d===d);
+ const tO=get(today),tI=get(dAdd(today,-1)),tII=get(dAdd(today,-2));
+ if(tO&&tO.k!=null){$('kOggi').textContent=kw(tO.k);$('eOggi').textContent=eu(tO.e)}
+ if(tI&&tI.k!=null){$('kIeri').textContent=kw(tI.k);$('eIeri').textContent=eu(tI.e)}
+ $('cOggi').textContent='finora';$('cOggi').className='cmp';
+ cmpTxt('cIeri',tI&&tI.k!=null?{k:tI.k}:null,tII&&tII.k!=null?{k:tII.k}:null,'sul giorno prima');
+ const td=new Date(today+'T12:00:00'),dow=(td.getDay()+6)%7,lun=dAdd(today,-dow);
+ const sW=somma(D,lun,today),pW=somma(D,dAdd(lun,-7),dAdd(today,-7));
+ $('kSett').textContent=sW?kw(sW.k):'--';$('eSett').textContent=sW?eu(sW.e):'';cmpTxt('cSett',sW,pW,'sugli stessi giorni');
+ const m1=today.slice(0,8)+'01',pm1=dAdd(m1,-1).slice(0,8)+'01',dom=td.getDate();
+ const pmLast=dAdd(m1,-1),pmSame=pm1.slice(0,8)+String(Math.min(dom,+pmLast.slice(8))).padStart(2,'0');
+ const sM=somma(D,m1,today),pM=somma(D,pm1,pmSame);
+ $('kMese').textContent=sM?kw(sM.k):'--';$('eMese').textContent=sM?eu(sM.e):'';cmpTxt('cMese',sM,pM&&pM.n>=Math.min(dom,5)?pM:null,'sul mese scorso');
+ const fatti=somma(D,m1,dAdd(today,-1)),gm=new Date(td.getFullYear(),td.getMonth()+1,0).getDate();
+ if(fatti&&fatti.n>=1){const kd=fatti.k/fatti.n,ed=fatti.e/fatti.n;$('stima').textContent=`A questo ritmo a fine mese arrivi a circa ${(kd*gm).toFixed(0)} kWh, cioè ${(ed*gm).toFixed(0)} € (media ${kd.toFixed(1).replace('.',',')} kWh al giorno).`}
+ else $('stima').textContent='La stima di fine mese compare da domani.';
+ if(!$('vStor').hidden){renderDays();renderHours()}
+}
+function bars(sv,vals,labels,opt){
+ const W=sv.clientWidth||320,H=sv.clientHeight||160,L=34,R=6,T=8,B=20,n=vals.length,mx=Math.max(0.1,...vals.filter(v=>v!=null));
+ const top=Math.ceil(mx*1.1*10)/10,bw=(W-L-R)/n,y=v=>T+(H-T-B)*(1-v/top);let g='';
+ [0,top/2,top].forEach(v=>g+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".08"/><text x="${L-5}" y="${y(v)+4}" text-anchor="end" font-size="10" fill="currentColor" opacity=".55">${opt.fmt(v)}</text>`);
+ vals.forEach((v,i)=>{const x=L+i*bw;if(labels[i])g+=`<text x="${x+bw/2}" y="${H-5}" text-anchor="middle" font-size="10" fill="currentColor" opacity=".55">${labels[i]}</text>`;
+  if(v==null)return;const hh=Math.max(1,(H-T-B)-(y(v)-T));
+  g+=`<rect data-i="${i}" x="${(x+1).toFixed(1)}" y="${(H-B-hh).toFixed(1)}" width="${Math.max(1,bw-2).toFixed(1)}" height="${hh.toFixed(1)}" rx="2" fill="${opt.col(i)}" style="cursor:pointer"><title>${opt.tip(i,v)}</title></rect>`;
+  g+=`<rect data-i="${i}" x="${x.toFixed(1)}" y="${T}" width="${bw.toFixed(1)}" height="${H-T-B}" fill="transparent" style="cursor:pointer"/>`});
+ sv.innerHTML=g}
+function renderDays(){const G=cg(),sv=$('gChart');if(!G){sv.innerHTML=`<text x="50%" y="50%" text-anchor="middle" fill="currentColor" opacity=".5" font-size="13">I consumi per giorno arrivano con il firmware r15</text>`;return}
+ const D=G.days.slice(-30),last=D.length-1;
+ bars(sv,D.map(x=>x.k),D.map((x,i)=>{const dd=new Date(x.d+'T12:00:00');return (i===last||dd.getDay()===1)?String(dd.getDate()):''}),
+  {fmt:v=>v.toFixed(v<10?1:0).replace('.',','),col:i=>D[i].d===selDay?'var(--olive)':i===last?'#e8743b88':'#e8743b',tip:(i,v)=>dLbl(D[i].d)+': '+v.toFixed(2).replace('.',',')+' kWh'});
+ sv._days=D}
+function renderHours(){if(!selDay){$('oBox').hidden=true;return}$('oBox').hidden=false;
+ let o=null;try{o=JSON.parse(st.consumi_ore||'null')}catch(e){}
+ const G=cg(),x=G&&G.days.find(z=>z.d===selDay);$('oTit').textContent=dLbl(selDay)+(x&&x.k!=null?' · '+x.k.toFixed(2).replace('.',',')+' kWh':'');
+ if(!o||o.d!==selDay){$('oChart').innerHTML=`<text x="50%" y="50%" text-anchor="middle" fill="currentColor" opacity=".5" font-size="13">Carico le ore…</text>`;return}
+ const kwh=o.wh.map(v=>v==null?null:v/1000);
+ bars($('oChart'),kwh,kwh.map((v,i)=>i%6===0?String(i):''),{fmt:v=>v.toFixed(1).replace('.',','),col:()=>'#e8743b',tip:(i,v)=>String(i).padStart(2,'0')+':00 – '+String(i+1).padStart(2,'0')+':00: '+Math.round(v*1000)+' Wh'})}
 function renderChart(){
  const sv=$('chart');let h=null;try{h=JSON.parse(st.storia||'null')}catch(e){}
  const W=sv.clientWidth||320,H=sv.clientHeight||220;
@@ -264,7 +324,11 @@ function renderChart(){
  for(let i=0;i<n;i++){const d=new Date(t0+i*ps);if(d.getMinutes()<10&&d.getHours()%(W<420?6:3)===0)ax+=`<text x="${x(i)}" y="${H-6}" text-anchor="middle" font-size="11" fill="currentColor" opacity=".55">${String(d.getHours()).padStart(2,'0')}:00</text>`}
  sv.innerHTML=ax+g+`<path d="${line(h.obj||[])}" fill="none" stroke="var(--olive2)" stroke-width="2" stroke-dasharray="5 4"/><path d="${line(h.temp)}" fill="none" stroke="var(--c)" stroke-width="2.5" stroke-linejoin="round"/>`;
 }
-const chartRO=new ResizeObserver(()=>{if(!$('vStor').hidden)renderChart()});chartRO.observe($('chart'));
+const chartRO=new ResizeObserver(()=>{if(!$('vStor').hidden){renderChart();renderDays();renderHours()}});chartRO.observe($('chart'));
+$('gChart').addEventListener('click',e=>{const r=e.target.closest('rect');if(!r||!$('gChart')._days)return;const d=$('gChart')._days[+r.dataset.i].d;
+ selDay=d;const G=cg(),today=G.days[G.days.length-1].d;let o=null;try{o=JSON.parse(st.consumi_ore||'null')}catch(_){}
+ if(!(o&&o.d===d)){if(d!==today||!o)pub('set/consumi_giorno',d)}renderDays();renderHours()});
+$('oX').addEventListener('click',()=>{selDay=null;renderDays();renderHours()});
 function render(){
  $('temp').textContent=fmt(num(st.temperatura));
  const ob=num(st.obiettivo);
@@ -290,6 +354,7 @@ function render(){
  let c={};try{c=JSON.parse(st.consumo||'{}')}catch(e){}
  const kw=v=>v==null?'--':(+v).toFixed(2).replace('.',',')+' kWh',eu=v=>v==null?'':(+v).toFixed(2).replace('.',',')+' €';
  $('kOggi').textContent=kw(c.oggi_kwh);$('eOggi').textContent=eu(c.oggi_eur);$('kIeri').textContent=kw(c.ieri_kwh);$('eIeri').textContent=eu(c.ieri_eur);
+ renderCons();
  renderLim();renderSys();
  if(!$('vStor').hidden)renderChart();
  if(!document.activeElement||document.activeElement.type!=='range')renderModes();
@@ -387,7 +452,7 @@ if('serviceWorker' in navigator){let had=!!navigator.serviceWorker.controller;le
  navigator.serviceWorker.register('sw.js',{updateViaCache:'none'}).then(r=>{r.update();document.addEventListener('visibilitychange',()=>{if(!document.hidden)r.update()})}).catch(()=>{});}
 $('bVer').addEventListener('click',()=>{pub('cmd','versione');toast('Controllo in corso…')});
 const TABS=[['tModes','vModes'],['tProg','vProg'],['tStor','vStor'],['tSys','vSys']];
-TABS.forEach(([t,v])=>$(t).addEventListener('click',()=>{TABS.forEach(([t2,v2])=>{$(v2).hidden=v2!==v;$(t2).classList.toggle('sel',t2===t)});if(v==='vStor')renderChart()}));
+TABS.forEach(([t,v])=>$(t).addEventListener('click',()=>{TABS.forEach(([t2,v2])=>{$(v2).hidden=v2!==v;$(t2).classList.toggle('sel',t2===t)});if(v==='vStor'){renderChart();renderDays();renderHours()}}));
 // programma: modifica
 let edit=null;
 function ensureDraft(){if(!draft)draft=(st.programma||[]).slice()}
