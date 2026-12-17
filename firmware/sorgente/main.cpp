@@ -38,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.16-r13"
+#define FW_VERSION "2026.12.17-r14"
 
 WebServer server(80);
 Preferences prefs;
@@ -196,12 +196,16 @@ String prossimoCambio() {
   struct tm t;
   if (!oraLocale(t)) return "";
   int oggi = (t.tm_wday + 6) % 7, adesso = t.tm_hour * 60 + t.tm_min;
+  char prec = modoAttuale();   // fasce consecutive con la stessa modalita' non sono un cambio
   for (int d = 0; d < 8; d++) {
-    int g = (oggi + d) % 7, migliore = 99999; char l0 = 0;
-    scorriFasce(prog[g], [&](int m, char l) {
-      if ((d > 0 || m > adesso) && m < migliore) { migliore = m; l0 = l; }
-    });
-    if (l0) return String(nomeModo(l0)) + (d == 0 ? "" : d == 1 ? " domani" : String(" ") + GIORNI[g]) + " alle " + hhmm(migliore);
+    int g = (oggi + d) % 7, ultimo = d == 0 ? adesso : -1;
+    while (true) {
+      int migliore = 99999; char l0 = 0;
+      scorriFasce(prog[g], [&](int m, char l) { if (m > ultimo && m < migliore) { migliore = m; l0 = l; } });
+      if (!l0) break;
+      if (l0 != prec) return String(nomeModo(l0)) + (d == 0 ? "" : d == 1 ? " domani" : String(" ") + GIORNI[g]) + " alle " + hhmm(migliore);
+      ultimo = migliore;
+    }
   }
   return "";
 }
@@ -290,7 +294,7 @@ void velocitaAggiungi(float v) {
   float s = 0;
   for (int i = 0; i < velN; i++) s += velCampioni[i];
   velocita = s / velN;
-  prefs.putBytes("velS2", velCampioni, sizeof(float) * velN);
+  prefs.putBytes("velS3", velCampioni, sizeof(float) * velN);
 }
 
 // Avvio anticipato: usa gia' la temperatura della prossima fascia se serve tempo per raggiungerla
@@ -332,7 +336,7 @@ void aggiornaAnticipo() {
   else if (anticipoId == id) anticipoInCorso = true;   // gia' iniziato: resta fino al cambio di fascia
   else {
     float diff = tempModo(m) - tempStanza;
-    // 10 minuti perche' la stufa si scaldi e 10 per l'ultimo tratto, dove il PID rallenta
+    // la velocita' e' misurata fino a 0,3 °C dall'obiettivo: 20 minuti in piu' per l'ultimo tratto, dove il PID rallenta
     float minuti = isnan(diff) ? -1 : min(120.0f, 20.0f + diff / velocita * 60.0f);
     if (diff > 0 && mm <= minuti) { anticipoInCorso = true; anticipoId = id; anticipoModo = m; anticipoOra = ora; }
     else anticipoInCorso = false;
@@ -684,7 +688,7 @@ void millConfigura() {
 
 // Stima della velocita' di riscaldamento: solo salite vere. Una salita comincia quando la stufa scalda e alla stanza
 // mancano almeno 0,6 °C, e finisce a 0,3 °C dall'obiettivo (tratto a piena potenza): il mantenimento col PID non conta.
-// I primi 10 minuti (la stufa si scalda) sono esclusi dalla durata: li aggiunge aggiornaAnticipo().
+// La durata comprende anche i primi minuti, mentre la stufa si scalda.
 // Chiamata ogni minuto da campiona(). Vale se la stanza e' salita di almeno 0,3 °C in almeno 15 minuti.
 void velocitaMisura(bool valida, float t, float ob) {
   static float ob0 = NAN;
@@ -697,7 +701,7 @@ void velocitaMisura(bool valida, float t, float ob) {
   unsigned long durata = millis() - riscInizio;
   if (t < ob - 0.3f && durata < 4UL * 3600000UL) return;
   if (t - riscT0 >= 0.3f && durata >= 15 * 60000UL) {
-    float v = (t - riscT0) / ((durata - 10 * 60000UL) / 3600000.0f);
+    float v = (t - riscT0) / (durata / 3600000.0f);
     velocitaAggiungi(v);
     Serial.printf("[VELOCITA] %.2f °C/h in %lu min, media %.2f °C/h\n", v, durata / 60000UL, velocita);
   }
@@ -732,8 +736,11 @@ const float PID_KI = 80.0f / 1800; // % per °C al secondo (tempo integrale 30 m
 const float PID_KD = 36000.0f;     // % per (°C/s): 0,1 °C in 10 minuti = 6 %
 bool pidOn = true;                 // salvato
 bool pidUsato = false;             // true se il PID sta regolando adesso
-float pidTenuta = 55.0f;           // potenza che basta a mantenere la temperatura (%), imparata e salvata
-float pidI = 55.0f;                // integrale (riparte da pidTenuta a ogni cambio di obiettivo)
+float pidTenuta18 = 45.0f;         // potenza che basta a mantenere 18 °C (%), imparata e salvata
+const float PID_TEN_GRADO = 25.0f; // in piu' (%) per ogni grado di obiettivo sopra i 18 °C
+float pidTenuta = 45.0f;           // potenza di mantenimento per l'obiettivo attuale
+float pidI = 45.0f;                // integrale (riparte da pidTenuta a ogni cambio di obiettivo)
+float tenutaPer(float ob) { return constrain(pidTenuta18 + PID_TEN_GRADO * (ob - 18.0f), 20.0f, 100.0f); }
 float pidOb = NAN;                 // obiettivo del giro precedente
 float pidUscita = NAN, pidErr = NAN;
 int pidPct = -1;                   // potenza decisa dal PID: 0 = pausa, 20-100 = scalda, -1 = mai calcolata
@@ -772,6 +779,7 @@ void pidPasso(float t, float ob) {
   if (pidTN >= 3 && pidTMs[pidTN - 1] > pidTMs[0]) pend = (pidT[pidTN - 1] - pidT[0]) / ((pidTMs[pidTN - 1] - pidTMs[0]) / 1000.0f);
   float e = ob - t;
   // nuovo obiettivo (cambio di fascia) o primo giro: l'integrale riparte dalla potenza di mantenimento
+  pidTenuta = tenutaPer(ob);
   if (isnan(pidOb) || fabsf(ob - pidOb) >= 0.3f) pidI = pidTenuta;
   pidOb = ob;
   float p = PID_KP * e, d = -PID_KD * pend;
@@ -789,7 +797,7 @@ void pidPasso(float t, float ob) {
   if (millRisponde && !((u >= 100 && e > 0) || (u <= 0 && e < 0))) pidI = constrain(pidI + passo, 0.0f, 100.0f);
   // stanza ferma sull'obiettivo: impara lentamente (circa 100 minuti) la potenza di mantenimento
   if (millRisponde && !limRidottaOn && fabsf(e) < 0.15f && fabsf(pend) < 0.15f / 3600 && u > 20 && u < 100)
-    pidTenuta = constrain(pidTenuta + (pidI - pidTenuta) * min(dt / 6000.0f, 0.05f), 20.0f, 90.0f);
+    pidTenuta18 = constrain(pidTenuta18 + (pidI - pidTenuta) * min(dt / 6000.0f, 0.05f), 5.0f, 90.0f);
   u = salita ? 100.0f : constrain(p + pidI + d, 0.0f, 100.0f);
   pidUscita = u; pidErr = e;
   int voluto = u < 20 ? 0 : min(100, (int)lroundf(u / 10) * 10);
@@ -1868,7 +1876,7 @@ void storiaCarica(time_t adesso) {
 void salvaTutto() {
   consumiSalva();
   static float tenSalvata = -1;
-  if (fabsf(pidTenuta - tenSalvata) >= 2) { tenSalvata = pidTenuta; prefs.putFloat("pidTen", pidTenuta); }
+  if (fabsf(pidTenuta18 - tenSalvata) >= 2) { tenSalvata = pidTenuta18; prefs.putFloat("pidT18", pidTenuta18); }
   storiaSalva();
   settSalva();
   ultimoSalvataggio = millis();
@@ -3161,15 +3169,26 @@ void setup() {
   rientroW = prefs.getInt("limRie", 2800);
   potNormale = prefs.getInt("potNorm", 90);
   pidOn = prefs.getBool("pidOn", true);
-  pidTenuta = constrain(prefs.getFloat("pidTen", 55.0f), 20.0f, 90.0f);
+  // r13 salvava la tenuta imparata (quasi sempre di notte a 18 °C) in "pidTen": diventa quella a 18 °C
+  if (!prefs.isKey("pidT18") && prefs.isKey("pidTen")) prefs.putFloat("pidT18", prefs.getFloat("pidTen", 45.0f));
+  if (prefs.isKey("pidTen")) prefs.remove("pidTen");
+  pidTenuta18 = constrain(prefs.getFloat("pidT18", 45.0f), 5.0f, 90.0f);
+  pidTenuta = tenutaPer(19.0f);
   if (prefs.isKey("eOggi")) {
     whOggi = prefs.getDouble("eOggi", 0);
     whIeri = prefs.getDouble("eIeri", 0);
     eGiorno = prefs.getLong("eGiorno", 0);
   }
   if (prefs.isKey("velS")) prefs.remove("velS");   // campioni delle versioni fino alla r12: falsati dalle ore di mantenimento col PID
-  if (prefs.isKey("velS2")) {
-    velN = min((int)(prefs.getBytes("velS2", velCampioni, sizeof(velCampioni)) / sizeof(float)), VEL_N);
+  // la r13 toglieva 10 minuti dalla durata: i suoi campioni (salite di circa 0,7 °C) vengono ricalcolati una volta
+  if (prefs.isKey("velS2") && !prefs.isKey("velS3")) {
+    float v[VEL_N]; int n = min((int)(prefs.getBytes("velS2", v, sizeof(v)) / sizeof(float)), VEL_N);
+    for (int i = 0; i < n; i++) v[i] = constrain(1.0f / (1.0f / v[i] + 10.0f / 60 / 0.7f), 0.3f, 5.0f);
+    if (n > 0) prefs.putBytes("velS3", v, sizeof(float) * n);
+    prefs.remove("velS2");
+  }
+  if (prefs.isKey("velS3")) {
+    velN = min((int)(prefs.getBytes("velS3", velCampioni, sizeof(velCampioni)) / sizeof(float)), VEL_N);
     if (velN > 0) { float s = 0; for (int i = 0; i < velN; i++) s += velCampioni[i]; velocita = s / velN; }
   }
   for (float &x : letture) x = NAN;
