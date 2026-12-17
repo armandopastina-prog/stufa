@@ -38,7 +38,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.17-r14"
+#define FW_VERSION "2026.12.17-r16"
 
 WebServer server(80);
 Preferences prefs;
@@ -1053,7 +1053,10 @@ const char *TG_AIUTO =
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
   "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
   "Antigelo 7 - temperatura durante la vacanza\n"
-  "Consumi - energia e costo di oggi e ieri\n"
+  "Consumi - notte, oggi, ieri, mese e stima di fine mese\n"
+  "Riepilogo on/off - messaggio dei consumi ogni mattina alle 10\n"
+  "Posizione Nome del comune - per la temperatura esterna (Open-Meteo)\n"
+  "Meteo - temperatura esterna di oggi e ieri\n"
   "Anticipo on/off - avvio anticipato prima delle fasce più calde\n"
   "Finestra on/off - pausa se la stanza si raffredda di colpo\n"
   "Prezzo 0.33 - prezzo dell'energia in €/kWh\n"
@@ -1065,6 +1068,14 @@ const char *TG_AIUTO =
   "Aggiorna - installa la nuova versione del firmware";
 
 // definite piu' avanti
+String testoRiepilogo();
+String cmdRiepilogo(String v);
+String cmdConsumiGiorno(const String &v);
+extern bool cPubblicaGiorni, cPubblicaOre, cPubblicaAltri;
+String cmdPosizione(const String &v);
+String testoMeteo();
+void consumiSalvaGiorni();
+void consumiSalvaOre();
 String testoDiagnostica();
 String testoResoconto();
 String cmdAggiorna();
@@ -1243,7 +1254,13 @@ String eseguiComando(String testo) {
   } else if (parola == "finestra" && valore.length()) {
     return cmdFinestra(valore);
   } else if (parola == "consumi" || parola == "consumo") {
-    return testoConsumi();
+    return testoRiepilogo();
+  } else if (parola == "riepilogo") {
+    return cmdRiepilogo(valore);
+  } else if (parola == "posizione") {
+    return cmdPosizione(valore);
+  } else if (parola == "meteo") {
+    return testoMeteo();
   } else if (parola == "diagnostica") {
     return testoDiagnostica();
   } else if (parola == "resoconto") {
@@ -1692,6 +1709,7 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
   else if (t == "set/potenza_pct") risposta = cmdPotenzaMax(v);
   else if (t == "set/soglia_w") risposta = cmdSoglia(v, false);
   else if (t == "set/rientro_w") risposta = cmdSoglia(v, true);
+  else if (t == "set/consumi_giorno") risposta = cmdConsumiGiorno(v);
   else { comandoDaMqtt = false; return; }
   comandoDaMqtt = false;
   mqRispondi(risposta);
@@ -1754,6 +1772,7 @@ void mqLoop() {
     }
     mqForzaPubblica = true;
     mqStoriaDaPubblicare = true;
+    cPubblicaGiorni = cPubblicaOre = cPubblicaAltri = true;
     mqPubblicaSeServe();
     if (mqtt.connected()) mqDiagSeServe();
   } else {
@@ -1875,6 +1894,7 @@ void storiaCarica(time_t adesso) {
 // Salva storico, consumi e settimana (ogni 30 minuti e prima di un riavvio comandato o OTA)
 void salvaTutto() {
   consumiSalva();
+  consumiSalvaGiorni(); consumiSalvaOre();
   static float tenSalvata = -1;
   if (fabsf(pidTenuta18 - tenSalvata) >= 2) { tenSalvata = pidTenuta18; prefs.putFloat("pidT18", pidTenuta18); }
   storiaSalva();
@@ -1917,6 +1937,298 @@ void millControllo() {
   }
 }
 
+// ---------------------------------------------------------------- CONSUMI PER GIORNO E PER ORA (in flash)
+// Giorni: Wh degli ultimi 62 giorni (0xFFFF = nessun dato). Ore: Wh per ora degli ultimi 31 giorni.
+// Gli indici sono giornoLocale() (un numero per giorno). Salvati a ogni cambio d'ora e con salvaTutto().
+const int CG_N = 62, CO_N = 31;
+const uint16_t C_NULLO = 0xFFFF;
+struct ConsGiorni { uint16_t ver; int32_t ultimo; uint16_t wh[CG_N]; };   // wh[i] = giorno (ultimo - CG_N + 1 + i)
+struct ConsOre { uint16_t ver; int32_t giorno[CO_N]; uint16_t wh[CO_N][24]; };   // riga = giorno % CO_N
+ConsGiorni cGiorni;
+ConsOre cOre;
+bool cCaricati = false, cPubblicaGiorni = false, cPubblicaOre = false, cPubblicaAltri = false, riepilogoOn = true;
+long cOreRichiesto = 0; unsigned long cOreRichiestoMs = 0;   // giorno chiesto con set/consumi_giorno
+int cUltimaOra = -1;
+float cOraAcc = 0;   // Wh dell'ora in corso non ancora interi
+
+// r16: finestre di 31 giorni (l'ultima riga = oggi) per fasce, casa e meteo
+template <int K> struct Fin31 {
+  uint16_t ver; int32_t ultimo; uint16_t v[31][K];
+  void azzera(long g) { ver = 1; ultimo = g; for (auto &r : v) for (auto &x : r) x = C_NULLO; }
+  void avanza(long g) {
+    if (ultimo == 0 || g - ultimo >= 31 || g < ultimo - 31) { azzera(g); return; }
+    while (ultimo < g) { memmove(v, v + 1, sizeof(v) - sizeof(v[0])); for (auto &x : v[30]) x = C_NULLO; ultimo++; }
+  }
+  uint16_t *riga(long g) { long i = g - (ultimo - 30); return i >= 0 && i < 31 ? v[i] : nullptr; }
+  void carica(const char *k, long g) { if (!prefs.isKey(k) || prefs.getBytes(k, this, sizeof(*this)) != sizeof(*this) || ver != 1) azzera(g); avanza(g); }
+  void salva(const char *k) { prefs.putBytes(k, this, sizeof(*this)); }
+};
+Fin31<4> cFasce;   // Wh in Comfort, Sonno, Assente, altro (spenta, vacanza, controllo spento)
+Fin31<2> cCasa;    // Wh della casa (dal contatore del misuratore), minuti con il misuratore raggiungibile
+Fin31<3> cMeteo;   // temperatura esterna media, minima, massima (decimi di grado + 1000)
+float fasciaAcc[4] = {0, 0, 0, 0};
+long casaContPrec = -1;   // ultimo valore del contatore della casa (scatti da 10 Wh), salvato ogni ora
+String meteoLuogo; float meteoLat = NAN, meteoLon = NAN, meteoOra = NAN;
+bool meteoDaLeggere = true; unsigned long meteoProvaMs = 0; String meteoErr;
+void meteoLeggi();
+String dataDiGiorno(long g);
+long giornoDiData(const String &s);
+long consumiGiornoWh(long g, long oggi);
+
+void consumiSalvaGiorni() {
+  if (!cCaricati) return;
+  prefs.putBytes("cGiorni", &cGiorni, sizeof(cGiorni));
+  cFasce.salva("cFasce"); cCasa.salva("cCasa"); cMeteo.salva("cMeteo");
+  if (casaContPrec >= 0) prefs.putLong("cCont", casaContPrec);
+}
+
+void consumiSalvaOre() { if (cCaricati) prefs.putBytes("cOre", &cOre, sizeof(cOre)); }
+
+// Sposta la finestra dei giorni fino a g (i giorni saltati restano senza dati)
+void cgAvanza(long g) {
+  if (cGiorni.ultimo == 0 || g - cGiorni.ultimo >= CG_N || g < cGiorni.ultimo - CG_N) {
+    for (auto &x : cGiorni.wh) x = C_NULLO;
+    cGiorni.ultimo = g; return;
+  }
+  while (cGiorni.ultimo < g) { memmove(cGiorni.wh, cGiorni.wh + 1, (CG_N - 1) * 2); cGiorni.wh[CG_N - 1] = C_NULLO; cGiorni.ultimo++; }
+}
+uint16_t *cgCella(long g) { long i = g - (cGiorni.ultimo - CG_N + 1); return i >= 0 && i < CG_N ? &cGiorni.wh[i] : nullptr; }
+uint16_t *coRiga(long g, bool crea) {
+  int r = (int)(((g % CO_N) + CO_N) % CO_N);
+  if (cOre.giorno[r] != g) { if (!crea) return nullptr; cOre.giorno[r] = g; for (auto &x : cOre.wh[r]) x = C_NULLO; }
+  return cOre.wh[r];
+}
+
+void consumiCarica(long oggi) {
+  cCaricati = true;
+  if (!prefs.isKey("cGiorni") || prefs.getBytes("cGiorni", &cGiorni, sizeof(cGiorni)) != sizeof(cGiorni) || cGiorni.ver != 1) {
+    cGiorni.ver = 1; cGiorni.ultimo = 0; cgAvanza(oggi);
+    if (eGiorno == oggi && whIeri > 0) *cgCella(oggi - 1) = (uint16_t)min(lround(whIeri), 65000L);   // dalla versione precedente
+  }
+  if (!prefs.isKey("cOre") || prefs.getBytes("cOre", &cOre, sizeof(cOre)) != sizeof(cOre) || cOre.ver != 1) {
+    cOre.ver = 1; for (auto &g : cOre.giorno) g = 0;
+  }
+  cgAvanza(oggi);
+  cFasce.carica("cFasce", oggi); cCasa.carica("cCasa", oggi); cMeteo.carica("cMeteo", oggi);
+  if (casaContPrec < 0) casaContPrec = prefs.getLong("cCont", -1);
+  meteoLuogo = prefs.getString("metNome", "");
+  if (prefs.isKey("metLat")) { meteoLat = prefs.getFloat("metLat", NAN); meteoLon = prefs.getFloat("metLon", NAN); }
+  cPubblicaGiorni = cPubblicaOre = cPubblicaAltri = true;
+}
+
+// Aggiunge l'energia misurata (Wh) all'ora e al giorno in corso
+void consumiAggiungi(double inc) {
+  struct tm t; long g = giornoLocale();
+  if (!g || !oraLocale(t) || inc <= 0) return;
+  if (!cCaricati) consumiCarica(g);
+  cgAvanza(g);
+  uint16_t *r = coRiga(g, true);
+  cOraAcc += inc;
+  int intero = (int)cOraAcc; cOraAcc -= intero;
+  if (intero > 0) r[t.tm_hour] = (uint16_t)min((r[t.tm_hour] == C_NULLO ? 0 : r[t.tm_hour]) + intero, 65000);
+  // fascia in corso: quella del programma o della sostituzione; "altro" se spenta, in vacanza o col controllo spento
+  char m = modoAttuale();
+  int f = (stufaSpenta || inVacanza() || !attivo) ? 3 : m == 'C' ? 0 : m == 'S' ? 1 : 2;
+  cFasce.avanza(g);
+  if (uint16_t *rf = cFasce.riga(g)) {
+    fasciaAcc[f] += inc; int fi = (int)fasciaAcc[f]; fasciaAcc[f] -= fi;
+    for (int k = 0; k < 4; k++) if (rf[k] == C_NULLO) rf[k] = 0;
+    if (fi > 0) rf[f] = (uint16_t)min(rf[f] + fi, 65000);
+  }
+}
+
+// Contatore di energia della casa (scatti da 10 Wh): la differenza va al giorno in corso, anche dopo un buco
+void casaContatore(long e) {
+  long g = giornoLocale();
+  if (!g || !cCaricati) { if (casaContPrec < 0) casaContPrec = e; return; }
+  if (casaContPrec >= 0 && e >= casaContPrec && e - casaContPrec < 3000) {
+    cCasa.avanza(g);
+    if (uint16_t *r = cCasa.riga(g)) r[0] = (uint16_t)min((r[0] == C_NULLO ? 0 : r[0]) + (e - casaContPrec) * 10, 65000L);
+  }
+  casaContPrec = e;
+}
+
+void scriviKwh(Print &o, long wh) { if (wh < 0) o.print("null"); else o.print(wh / 1000.0, 2); }
+long casaGiornoWh(long g, long oggi, bool &parziale) {   // -1 se il misuratore e' mancato per buona parte del giorno
+  uint16_t *r = cCasa.riga(g); parziale = true;
+  if (!r || r[0] == C_NULLO || r[1] == C_NULLO) return -1;
+  struct tm t; int trascorsi = 1440;
+  if (g == oggi && oraLocale(t)) trascorsi = max(1, t.tm_hour * 60 + t.tm_min);
+  if (r[1] < trascorsi / 2) return -1;
+  parziale = r[1] < trascorsi * 95 / 100;
+  return r[0];
+}
+float meteoValore(long g, int k) { uint16_t *r = cMeteo.riga(g); return r && r[k] != C_NULLO ? (r[k] - 1000) / 10.0f : NAN; }
+
+void consumiAltriScrivi(Print &o, int quale, long oggi) {
+  long g0 = oggi - 30;
+  o.print("{\"t0\":\""); o.print(dataDiGiorno(g0)); o.print('"');
+  if (quale == 0) {          // fasce
+    const char *nomi[4] = {"c", "s", "a", "x"};
+    for (int k = 0; k < 4; k++) {
+      o.print(",\""); o.print(nomi[k]); o.print("\":[");
+      for (int i = 0; i < 31; i++) { if (i) o.print(','); uint16_t *r = cFasce.riga(g0 + i); scriviKwh(o, r && r[k] != C_NULLO ? r[k] : -1); }
+      o.print(']');
+    }
+  } else if (quale == 1) {   // casa
+    o.print(",\"kwh\":[");
+    for (int i = 0; i < 31; i++) { bool p; if (i) o.print(','); scriviKwh(o, casaGiornoWh(g0 + i, oggi, p)); }
+    o.print("],\"parziale\":[");
+    for (int i = 0; i < 31; i++) { bool p; if (i) o.print(','); long w = casaGiornoWh(g0 + i, oggi, p); o.print(w >= 0 && p ? 1 : 0); }
+    o.print(']');
+  } else {                   // meteo
+    const char *nomi[3] = {"tmed", "tmin", "tmax"};
+    for (int k = 0; k < 3; k++) {
+      o.print(",\""); o.print(nomi[k]); o.print("\":[");
+      for (int i = 0; i < 31; i++) { if (i) o.print(','); float v = meteoValore(g0 + i, k); if (isnan(v)) o.print("null"); else o.print(v, 1); }
+      o.print(']');
+    }
+    o.print(",\"ora\":"); if (isnan(meteoOra)) o.print("null"); else o.print(meteoOra, 1);
+    o.print(",\"luogo\":\""); o.print(meteoLuogo); o.print('"');
+  }
+  o.print('}');
+}
+
+// Wh di un giorno: oggi = whOggi; prima dalla finestra dei giorni (-1 = nessun dato)
+long consumiGiornoWh(long g, long oggi) {
+  if (g == oggi && eGiorno == oggi) return lround(whOggi);
+  uint16_t *c = cgCella(g); return c && *c != C_NULLO ? *c : -1;
+}
+long consumiOreWh(long g, int h0, int h1) {   // somma delle ore [h0, h1) del giorno g, -1 se nessun dato
+  uint16_t *r = coRiga(g, false); if (!r) return -1;
+  long s = 0; bool qualcuno = false;
+  for (int h = h0; h < h1; h++) if (r[h] != C_NULLO) { s += r[h]; qualcuno = true; }
+  return qualcuno ? s : -1;
+}
+
+String dataDiGiorno(long g) {   // giornoLocale() -> "AAAA-MM-GG"
+  time_t x = (time_t)g * 86400 + 43200; struct tm t; localtime_r(&x, &t);
+  char b[12]; strftime(b, sizeof(b), "%Y-%m-%d", &t); return String(b);
+}
+long giornoDiData(const String &s) {   // "AAAA-MM-GG" -> giornoLocale(), 0 se non valida
+  int y, m, d;
+  if (s.length() != 10 || sscanf(s.c_str(), "%d-%d-%d", &y, &m, &d) != 3 || m < 1 || m > 12 || d < 1 || d > 31) return 0;
+  struct tm t = {}; t.tm_year = y - 1900; t.tm_mon = m - 1; t.tm_mday = d; t.tm_hour = 12; t.tm_isdst = -1;
+  return (long)(mktime(&t) / 86400);
+}
+
+// {"t0":"AAAA-MM-GG","kwh":[...62...],"eur":[...62...],"prezzo":0.33}, scritto a pezzi
+void consumiGiorniScrivi(Print &o, long oggi) {
+  o.print("{\"t0\":\""); o.print(dataDiGiorno(oggi - CG_N + 1)); o.print("\",\"kwh\":[");
+  for (int k = 0; k < CG_N; k++) { if (k) o.print(','); long w = consumiGiornoWh(oggi - CG_N + 1 + k, oggi); if (w < 0) o.print("null"); else o.print(w / 1000.0, 2); }
+  o.print("],\"eur\":[");
+  for (int k = 0; k < CG_N; k++) { if (k) o.print(','); long w = consumiGiornoWh(oggi - CG_N + 1 + k, oggi); if (w < 0) o.print("null"); else o.print(w / 1000.0 * prezzo, 2); }
+  o.print("],\"prezzo\":"); o.print(prezzo, 3); o.print('}');
+}
+
+bool mqPubblicaFlusso(const char *nome, const std::function<void(Print &)> &scrivi) {
+  ContaPrint conta; scrivi(conta);
+  String t = mqTopic(nome);
+  if (!mqtt.beginPublish(t.c_str(), conta.n, true)) return false;
+  BloccoPrint b([](const uint8_t *p, size_t n) { mqtt.write(p, n); });
+  scrivi(b); b.svuota();
+  return mqtt.endPublish();
+}
+
+void consumiPubblica() {
+  long oggi = giornoLocale();
+  if (!oggi || !mqtt.connected()) return;
+  if (!cCaricati) consumiCarica(oggi);
+  cgAvanza(oggi);
+  if (cPubblicaGiorni && mqPubblicaFlusso("consumi_giorni", [&](Print &o) { consumiGiorniScrivi(o, oggi); })) cPubblicaGiorni = false;
+  if (cPubblicaOre) {
+    long g = cOreRichiesto ? cOreRichiesto : oggi;
+    uint16_t *r = coRiga(g, false);
+    char b[220]; int n = snprintf(b, sizeof(b), "{\"d\":\"%s\",\"wh\":[", dataDiGiorno(g).c_str());
+    for (int h = 0; h < 24; h++) n += snprintf(b + n, sizeof(b) - n, h ? ",%s" : "%s", r && r[h] != C_NULLO ? String(r[h]).c_str() : "null");
+    snprintf(b + n, sizeof(b) - n, "]}");
+    if (mqtt.publish(mqTopic("consumi_ore").c_str(), b, true)) cPubblicaOre = false;
+  }
+  if (cPubblicaAltri) {
+    bool ok = mqPubblicaFlusso("consumi_fasce", [&](Print &o) { consumiAltriScrivi(o, 0, oggi); }) &&
+              mqPubblicaFlusso("consumi_casa", [&](Print &o) { consumiAltriScrivi(o, 1, oggi); });
+    if (ok && !isnan(meteoLat)) ok = mqPubblicaFlusso("meteo", [&](Print &o) { consumiAltriScrivi(o, 2, oggi); });
+    if (ok) cPubblicaAltri = false;
+  }
+}
+
+String cmdConsumiGiorno(const String &v) {
+  long g = giornoDiData(v), oggi = giornoLocale();
+  if (!g || !oggi) return esito(false, "Data non valida: usa AAAA-MM-GG.");
+  if (g > oggi || g <= oggi - CO_N) return esito(false, "Il dettaglio per ora c'è solo per gli ultimi " + String(CO_N) + " giorni.");
+  cOreRichiesto = g == oggi ? 0 : g; cOreRichiestoMs = millis(); cPubblicaOre = true;
+  return esito(true, "Dettaglio per ora del " + dataIt(dataDiGiorno(g)) + " pubblicato su consumi_ore.");
+}
+
+String euro(long wh) { return String(wh / 1000.0 * prezzo, 2) + " €"; }
+String kwhEur(long wh) { return wh < 0 ? String("nessun dato") : String(wh / 1000.0, 2) + " kWh (" + euro(wh) + ")"; }
+
+String testoRiepilogo() {
+  long oggi = giornoLocale(); struct tm t;
+  if (!oggi || !oraLocale(t)) return "Consumi: ora non ancora sincronizzata, riprova tra poco.";
+  if (!cCaricati) consumiCarica(oggi);
+  cgAvanza(oggi);
+  // notte: dalle 22:00 di ieri alle 7:00 di oggi
+  long a = consumiOreWh(oggi - 1, 22, 24), b = consumiOreWh(oggi, 0, 7);
+  long notte = a < 0 && b < 0 ? -1 : max(a, 0L) + max(b, 0L);
+  // mese: dal primo del mese a oggi; stima = media per giorno trascorso (oggi in proporzione all'ora) x giorni del mese
+  int giorniMese = (t.tm_mon == 1) ? ((t.tm_year % 4 == 0) ? 29 : 28) : (t.tm_mon == 3 || t.tm_mon == 5 || t.tm_mon == 8 || t.tm_mon == 10) ? 30 : 31;
+  long mese = 0; float trascorsi = 0;
+  for (int d = 1; d <= t.tm_mday; d++) {
+    long w = consumiGiornoWh(oggi - (t.tm_mday - d), oggi);
+    if (w < 0) continue;
+    mese += w;
+    trascorsi += d == t.tm_mday ? (t.tm_hour * 60 + t.tm_min) / 1440.0f : 1.0f;
+  }
+  String s = "Consumi della stufa\nNotte (22-7): " + kwhEur(notte) +
+             "\nOggi finora: " + kwhEur(lround(whOggi)) +
+             "\nIeri: " + kwhEur(consumiGiornoWh(oggi - 1, oggi)) +
+             "\nMese finora: " + kwhEur(mese);
+  if (trascorsi >= 1.0f) s += "\nStima a fine mese: " + kwhEur(lround(mese / trascorsi * giorniMese));
+  else s += "\nStima a fine mese: tra qualche giorno";
+  if (trascorsi < t.tm_mday - 0.5f) s += "\n(stima sui giorni con dati: alcuni giorni del mese mancano)";
+  bool parz; long casaIeri = casaGiornoWh(oggi - 1, oggi, parz), stufaIeri = consumiGiornoWh(oggi - 1, oggi);
+  if (casaIeri > 0 && stufaIeri >= 0)
+    s += "\nQuota della stufa sulla casa ieri: " + String(lround(stufaIeri * 100.0 / casaIeri)) + " % (casa " + String(casaIeri / 1000.0, 1) + " kWh" + (parz ? ", dati parziali)" : ")");
+  float tm = meteoValore(oggi - 1, 0);
+  if (!isnan(tm)) s += "\nTemperatura esterna ieri: media " + String(tm, 1) + " °C (min " + String(meteoValore(oggi - 1, 1), 1) + ", max " + String(meteoValore(oggi - 1, 2), 1) + ")";
+  s += "\nPrezzo " + String(prezzo, 3) + " €/kWh, energia stimata dalla potenza della stufa";
+  return s;
+}
+
+String cmdRiepilogo(String v) {
+  v.trim(); v.toLowerCase();
+  if (v == "prova") { bool ok = tgOwner.length() && tgInvia(tgOwner, testoRiepilogo()); return esito(ok, ok ? "Riepilogo inviato su Telegram." : "Invio su Telegram non riuscito."); }
+  if (v != "on" && v != "off") return String("Riepilogo del mattino ") + (riepilogoOn ? "attivo" : "spento") + ": usa riepilogo on o riepilogo off.";
+  riepilogoOn = v == "on"; prefs.putBool("riepOn", riepilogoOn);
+  return esito(true, riepilogoOn ? "Riepilogo dei consumi attivo: ogni mattina alle 10 su Telegram." : "Riepilogo del mattino spento.");
+}
+
+// Ogni minuto: cambio d'ora (salva e pubblica), ritorno a oggi del dettaglio orario, meteo, riepilogo delle 10
+void consumiOraLoop() {
+  struct tm t; long g = giornoLocale();
+  if (!g || !oraLocale(t)) return;
+  if (!cCaricati) consumiCarica(g);
+  cgAvanza(g);
+  if (uint16_t *c = cgCella(g)) if (eGiorno == g) *c = (uint16_t)min(lround(whOggi), 65000L);
+  if (t.tm_hour != cUltimaOra) {
+    if (cUltimaOra >= 0) { consumiSalvaGiorni(); consumiSalvaOre(); }
+    cUltimaOra = t.tm_hour;
+    meteoDaLeggere = true; meteoProvaMs = 0;
+    cOreRichiesto = 0; cPubblicaGiorni = cPubblicaOre = cPubblicaAltri = true;
+  }
+  if (cOreRichiesto && millis() - cOreRichiestoMs > 600000UL) { cOreRichiesto = 0; cPubblicaOre = true; }
+  // minuti con il misuratore raggiungibile (per sapere se il consumo della casa del giorno e' affidabile)
+  cCasa.avanza(g);
+  if (uint16_t *rc = cCasa.riga(g)) if (casaValida()) { if (rc[0] == C_NULLO) rc[0] = 0; rc[1] = rc[1] == C_NULLO ? 1 : rc[1] + 1; }
+  if (!isnan(meteoLat) && meteoDaLeggere && (!meteoProvaMs || millis() - meteoProvaMs > 600000UL) && WiFi.status() == WL_CONNECTED) meteoLeggi();
+  if (cPubblicaGiorni || cPubblicaOre) consumiPubblica();
+  static long riepInviato = -1;
+  if (riepInviato < 0) riepInviato = prefs.getLong("riepDay", 0);
+  if (riepilogoOn && tgOwner.length() && riepInviato != g && t.tm_hour >= 10 && t.tm_hour < 14) {
+    if (tgInvia(tgOwner, testoRiepilogo())) { riepInviato = g; prefs.putLong("riepDay", g); }
+  }
+}
 void campiona() {
   bool fresca = ultimaLettura && millis() - ultimaLettura < 180000UL && !isnan(tempStanza);
 
@@ -1954,6 +2266,7 @@ void campiona() {
       double inc = w * (min(millis() - millUltimaMisura, 180000UL) / 3600000.0);
       whOggi += inc;
       sett.wh += inc;
+      consumiAggiungi(inc);
     }
     millUltimaMisura = millis();
   }
@@ -1969,6 +2282,7 @@ void campiona() {
   }
   // scrittura in flash al massimo ogni 30 minuti (usura)
   if (millis() - ultimoSalvataggio >= 30 * 60000UL) salvaTutto();
+  consumiOraLoop();
 
   // --- vacanza finita: dal giorno dopo l'ultimo torna al programma
   if (vacanzaFino.length()) {
@@ -2244,6 +2558,76 @@ void aggRegistraEsito(const String &err) {
   mqAggPubblica = true;
 }
 
+// ---------------------------------------------------------------- METEO (Open-Meteo, senza chiave)
+// La posizione (comune, lat, lon) e' solo in NVS: impostata da Telegram con "posizione Nome".
+bool meteoGet(const String &url, JsonDocument &d, String &err) {
+  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) tgReset();   // libera memoria per il TLS (Telegram si ricollega)
+  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) { err = "memoria insufficiente per la connessione sicura"; return false; }
+  WiFiClientSecure c; c.setCACert(CA_AGGIORNA); c.setHandshakeTimeout(10);
+  HTTPClient http; http.useHTTP10(true); http.setConnectTimeout(8000); http.setTimeout(10000);
+  if (!http.begin(c, url)) { err = "indirizzo non valido"; return false; }
+  int rc = http.GET();
+  if (rc != 200) { err = httpErrore(rc); http.end(); return false; }
+  DeserializationError e = deserializeJson(d, http.getStream());
+  http.end();
+  if (e) { err = String("risposta non valida: ") + e.c_str(); return false; }
+  return true;
+}
+
+String urlCodifica(const String &s) {
+  String o; char b[4];
+  for (unsigned char ch : s) { if (isalnum(ch) || ch == '-' || ch == '.' || ch == '_') o += (char)ch; else { snprintf(b, sizeof(b), "%%%02X", ch); o += b; } }
+  return o;
+}
+
+void meteoLeggi() {
+  meteoProvaMs = millis(); if (!meteoProvaMs) meteoProvaMs = 1;
+  char url[330];
+  snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m"
+           "&daily=temperature_2m_mean,temperature_2m_min,temperature_2m_max&past_days=1&forecast_days=1&timezone=Europe%%2FRome", meteoLat, meteoLon);
+  JsonDocument d; String err;
+  if (!meteoGet(url, d, err)) { meteoErr = err; Serial.printf("[METEO] %s\n", err.c_str()); return; }
+  if (d["current"]["temperature_2m"].is<float>()) meteoOra = d["current"]["temperature_2m"].as<float>();
+  JsonArray tt = d["daily"]["time"];
+  long oggi = giornoLocale(); if (oggi) cMeteo.avanza(oggi);
+  const char *k[3] = {"temperature_2m_mean", "temperature_2m_min", "temperature_2m_max"};
+  for (size_t i = 0; i < tt.size(); i++) {
+    uint16_t *r = cMeteo.riga(giornoDiData(String(tt[i] | "")));
+    if (!r) continue;
+    for (int j = 0; j < 3; j++) { JsonVariant v = d["daily"][k[j]][i]; if (v.is<float>()) r[j] = (uint16_t)lround(v.as<float>() * 10 + 1000); }
+  }
+  meteoDaLeggere = false; meteoErr = ""; cPubblicaAltri = true;
+}
+
+String cmdPosizione(const String &v) {
+  if (v.isEmpty()) return meteoLuogo.length() ? "Posizione per il meteo: " + meteoLuogo + ". Per cambiarla: posizione Nome del comune"
+                                              : String("Posizione non impostata. Scrivi: posizione Nome del comune");
+  JsonDocument d; String err;
+  if (!meteoGet("https://geocoding-api.open-meteo.com/v1/search?count=1&language=it&format=json&countryCode=IT&name=" + urlCodifica(v), d, err))
+    return esito(false, "Ricerca del comune non riuscita: " + err + ". Riprova tra poco.");
+  JsonObject r = d["results"][0];
+  if (r.isNull() || !r["latitude"].is<float>()) return esito(false, "Comune non trovato in Italia: controlla il nome.");
+  String nome = r["name"] | "";
+  nome.replace("\"", ""); nome.replace("\\", "");
+  String prov = r["admin2"] | (r["admin1"] | "");
+  meteoLat = r["latitude"]; meteoLon = r["longitude"]; meteoLuogo = nome.substring(0, 40);
+  prefs.putFloat("metLat", meteoLat); prefs.putFloat("metLon", meteoLon); prefs.putString("metNome", meteoLuogo);
+  meteoDaLeggere = true; meteoProvaMs = 0; meteoOra = NAN;
+  return esito(true, "Posizione impostata: " + meteoLuogo + (prov.length() ? " (" + prov + ")" : String()) + ". La temperatura esterna arriva entro un minuto.");
+}
+
+String testoMeteo() {
+  if (isnan(meteoLat)) return "Temperatura esterna non disponibile: imposta il comune con  posizione Nome del comune  (es. posizione Milano).";
+  long oggi = giornoLocale();
+  String s = "Meteo a " + meteoLuogo + "\nOra: " + (isnan(meteoOra) ? String("--") : String(meteoOra, 1) + " °C");
+  for (int d = 0; d <= 1; d++) {
+    float m = meteoValore(oggi - d, 0);
+    if (!isnan(m)) s += String(d ? "\nIeri" : "\nOggi") + ": media " + String(m, 1) + " °C, min " + String(meteoValore(oggi - d, 1), 1) + ", max " + String(meteoValore(oggi - d, 2), 1);
+  }
+  if (meteoErr.length()) s += "\nUltimo errore: " + meteoErr;
+  return s;
+}
+
 String aggLeggiVersioneUnaVolta() {
   // libera memoria per il TLS verso GitHub: chiude Telegram e hub (si ricollegano da soli). Resta solo l'MQTT.
   tgReset(); dgClient.stop();
@@ -2471,6 +2855,7 @@ void tyDati(const char *js, size_t n) {
   // quindi il tempo tra due scatti da' la potenza media: W = 10 Wh * 3600 s / intervallo
   if (dps["1"].is<long>()) {
     long e = dps["1"].as<long>();
+    casaContatore(e);
     if (eUltimo >= 0 && e > eUltimo && e - eUltimo < 50) {
       if (eScattoMs) {
         unsigned long dt = millis() - eScattoMs;
@@ -3169,6 +3554,7 @@ void setup() {
   rientroW = prefs.getInt("limRie", 2800);
   potNormale = prefs.getInt("potNorm", 90);
   pidOn = prefs.getBool("pidOn", true);
+  riepilogoOn = prefs.getBool("riepOn", true);
   // r13 salvava la tenuta imparata (quasi sempre di notte a 18 °C) in "pidTen": diventa quella a 18 °C
   if (!prefs.isKey("pidT18") && prefs.isKey("pidTen")) prefs.putFloat("pidT18", prefs.getFloat("pidTen", 45.0f));
   if (prefs.isKey("pidTen")) prefs.remove("pidTen");
