@@ -282,8 +282,8 @@ function renderCons(){
  const sM=somma(D,m1,today),pM=somma(D,pm1,pmSame);
  $('kMese').textContent=sM?kw(sM.k):'--';$('eMese').textContent=sM?eu(sM.e):'';cmpTxt('cMese',sM,pM&&pM.n>=Math.min(dom,5)?pM:null,'sul mese scorso');
  const fatti=somma(D,m1,dAdd(today,-1)),gm=new Date(td.getFullYear(),td.getMonth()+1,0).getDate();
- if(fatti&&fatti.n>=1){const kd=fatti.k/fatti.n,ed=fatti.e/fatti.n;$('stima').textContent=`A questo ritmo a fine mese arrivi a circa ${(kd*gm).toFixed(0)} kWh, cioè ${(ed*gm).toFixed(0)} € (media ${kd.toFixed(1).replace('.',',')} kWh al giorno).`}
- else $('stima').textContent='La stima di fine mese compare da domani.';
+ if(fatti&&fatti.n>=3){const kd=fatti.k/fatti.n,ed=fatti.e/fatti.n;$('stima').textContent=`A questo ritmo a fine mese arrivi a circa ${(kd*gm).toFixed(0)} kWh, cioè ${(ed*gm).toFixed(0)} € (media ${kd.toFixed(1).replace('.',',')} kWh al giorno).`}
+ else $('stima').textContent='La stima di fine mese compare dopo 3 giorni di dati.';
  if(!$('vStor').hidden){renderDays();renderHours()}
 }
 function bars(sv,vals,labels,opt){
@@ -305,6 +305,7 @@ function renderHours(){if(!selDay){$('oBox').hidden=true;return}$('oBox').hidden
  const G=cg(),x=G&&G.days.find(z=>z.d===selDay);$('oTit').textContent=dLbl(selDay)+(x&&x.k!=null?' · '+x.k.toFixed(2).replace('.',',')+' kWh':'');
  if(!o||o.d!==selDay){$('oChart').innerHTML=`<text x="50%" y="50%" text-anchor="middle" fill="currentColor" opacity=".5" font-size="13">Carico le ore…</text>`;return}
  const kwh=o.wh.map(v=>v==null?null:v/1000);
+ if(kwh.every(v=>v==null)){$('oChart').innerHTML=`<text x="50%" y="50%" text-anchor="middle" fill="currentColor" opacity=".5" font-size="13">Nessun dato orario per questo giorno</text>`;return}
  bars($('oChart'),kwh,kwh.map((v,i)=>i%6===0?String(i):''),{fmt:v=>v.toFixed(1).replace('.',','),col:()=>'#e8743b',tip:(i,v)=>String(i).padStart(2,'0')+':00 – '+String(i+1).padStart(2,'0')+':00: '+Math.round(v*1000)+' Wh'})}
 function renderChart(){
  const sv=$('chart');let h=null;try{h=JSON.parse(st.storia||'null')}catch(e){}
