@@ -155,8 +155,14 @@ input[type=number].sm{width:6em}
     <div class="r" style="margin-top:8px"><small>Prezzo energia</small><span><input type="number" class="sm" id="prezzo" step="0.01" min="0" max="2" aria-label="Prezzo per kWh"> €/kWh</span></div></div>
    <div class="card"><h3 id="gTit">Ultimi 30 giorni</h3><small id="gSub">Tocca una barra per vedere le ore</small>
     <div class="fig" style="height:170px"><svg id="gChart" role="img" aria-label="Consumo per giorno"></svg></div>
+    <div class="leg" id="gLeg"><span><i style="background:#e8743b"></i>Stufa</span><span id="gLegCasa" hidden><i style="background:currentColor;opacity:.15;height:10px"></i>Casa</span><span id="gLegT" hidden><i style="background:#4a86c5"></i>Fuori (media)</span></div>
     <div id="oBox" hidden><div class="r" style="min-height:30px"><b id="oTit" style="font-size:15px"></b><button class="btn ghost" id="oX" style="padding:4px 12px">Chiudi</button></div>
     <div class="fig" style="height:150px"><svg id="oChart" role="img" aria-label="Consumo per ora"></svg></div></div></div>
+   <div class="card"><h3>Dove consumi</h3><small id="fSub">Ultimi 30 giorni, per fascia</small>
+    <div id="fBar" style="display:flex;height:14px;border-radius:7px;overflow:hidden;margin:10px 0 8px;background:var(--bg)"></div>
+    <div id="fList"></div></div>
+   <div class="card"><h3>Stufa sulla casa</h3><small>Quanta parte dei consumi della casa è della stufa</small>
+    <div class="kpi" style="margin-top:8px"><div><small>Ieri</small><b id="qIeri">--</b><small id="qIeriD"></small></div><div><small>Ultimi 30 giorni</small><b id="q30">--</b><small id="q30D"></small></div></div></div>
    <div class="card"><h3>Questa settimana</h3><div class="kpi"><div><small>Consumo</small><b id="wK">--</b><small id="wE"></small></div><div><small>Settimana scorsa</small><b id="wPK">--</b><small id="wPE"></small></div></div>
     <p class="note" id="wT" style="margin:8px 0 0"></p></div>
   </section>
@@ -285,9 +291,10 @@ function renderCons(){
  if(fatti&&fatti.n>=3){const kd=fatti.k/fatti.n,ed=fatti.e/fatti.n;$('stima').textContent=`A questo ritmo a fine mese arrivi a circa ${(kd*gm).toFixed(0)} kWh, cioè ${(ed*gm).toFixed(0)} € (media ${kd.toFixed(1).replace('.',',')} kWh al giorno).`}
  else $('stima').textContent='La stima di fine mese compare dopo 3 giorni di dati.';
  if(!$('vStor').hidden){renderDays();renderHours()}
+ renderFasce();renderQuota();
 }
 function bars(sv,vals,labels,opt){
- const W=sv.clientWidth||320,H=sv.clientHeight||160,L=34,R=6,T=8,B=20,n=vals.length,mx=Math.max(0.1,...vals.filter(v=>v!=null));
+ const W=sv.clientWidth||320,H=sv.clientHeight||160,L=34,R=6,T=8,B=20,n=vals.length,mx=Math.max(0.1,opt.max||0,...vals.filter(v=>v!=null));
  const top=Math.ceil(mx*1.1*10)/10,bw=(W-L-R)/n,y=v=>T+(H-T-B)*(1-v/top);let g='';
  [0,top/2,top].forEach(v=>g+=`<line x1="${L}" x2="${W-R}" y1="${y(v)}" y2="${y(v)}" stroke="currentColor" opacity=".08"/><text x="${L-5}" y="${y(v)+4}" text-anchor="end" font-size="10" fill="currentColor" opacity=".55">${opt.fmt(v)}</text>`);
  vals.forEach((v,i)=>{const x=L+i*bw;if(labels[i])g+=`<text x="${x+bw/2}" y="${H-5}" text-anchor="middle" font-size="10" fill="currentColor" opacity=".55">${labels[i]}</text>`;
@@ -295,11 +302,41 @@ function bars(sv,vals,labels,opt){
   g+=`<rect data-i="${i}" x="${(x+1).toFixed(1)}" y="${(H-B-hh).toFixed(1)}" width="${Math.max(1,bw-2).toFixed(1)}" height="${hh.toFixed(1)}" rx="2" fill="${opt.col(i)}" style="cursor:pointer"><title>${opt.tip(i,v)}</title></rect>`;
   g+=`<rect data-i="${i}" x="${x.toFixed(1)}" y="${T}" width="${bw.toFixed(1)}" height="${H-T-B}" fill="transparent" style="cursor:pointer"/>`});
  sv.innerHTML=g}
+function arr31(key,field){let o=null;try{o=JSON.parse(st[key]||'null')}catch(e){}if(!o||!o.t0||!o[field])return null;const m={};o[field].forEach((v,i)=>{if(v!=null)m[dAdd(o.t0,i)]=+v});m._o=o;return m}
+function renderFasce(){
+ let f=null;try{f=JSON.parse(st.consumi_fasce||'null')}catch(e){}
+ if(!f||!f.t0){$('fBar').innerHTML='';$('fList').innerHTML='<p class="note">Arriva con il firmware r16.</p>';return}
+ const G=cg(),prezzo=G?G.prezzo:0.33,n=(f.c||[]).length,from=Math.max(0,n-30),sum=a=>(a||[]).slice(from).reduce((t,v)=>t+(v==null?0:+v),0);
+ const parts=[['Comfort',sum(f.c),'var(--c)','var(--cbg)','C'],['Sonno',sum(f.s),'var(--s)','var(--sbg)','S'],['Assente',sum(f.a),'var(--a)','var(--abg)','A'],['Altro',sum(f.x),'var(--mute)','var(--bg)','']];
+ const tot=parts.reduce((t,p)=>t+p[1],0);if(!(tot>0)){$('fBar').innerHTML='';$('fList').innerHTML='<p class="note">Ancora nessun consumo registrato per fascia.</p>';return}
+ const giorni=(f.c||[]).slice(from).filter((v,i)=>v!=null||(f.s||[])[from+i]!=null||(f.a||[])[from+i]!=null).length;
+ $('fSub').textContent=giorni<30?`Ultimi ${giorni} giorn${giorni===1?'o':'i'}, per fascia`:'Ultimi 30 giorni, per fascia';
+ $('fBar').innerHTML=parts.filter(p=>p[1]>0).map(p=>`<div style="width:${(p[1]/tot*100).toFixed(1)}%;background:${p[2]}"></div>`).join('');
+ const t=num(st.comfort),so=num(st.sonno),as=num(st.assente),tt={C:t,S:so,A:as};
+ $('fList').innerHTML=parts.filter(p=>p[1]>0).map(p=>`<div style="display:grid;grid-template-columns:1fr auto;align-items:center;gap:8px;min-height:38px"><span style="display:flex;align-items:center;gap:8px;white-space:nowrap">${p[4]?ICON[p[4]].replace('<svg','<svg width="18" height="18"'):''}${p[0]}${p[4]&&tt[p[4]]!=null?' <small>('+fmt(tt[p[4]])+' °C)</small>':''}</span><span style="text-align:right;white-space:nowrap"><b>${p[1].toFixed(1).replace('.',',')} kWh</b><br><small>${(p[1]*prezzo).toFixed(2).replace('.',',')} € · ${Math.round(p[1]/tot*100)}%</small></span></div>`).join('')+
+  `<p class="note" style="margin:6px 0 0">Mezzo grado in meno vale in genere il 5–7% del consumo di quella fascia.</p>`}
+function renderQuota(){
+ const G=cg(),casa=arr31('consumi_casa','kwh');if(!G||!casa){$('qIeri').textContent='--';$('q30').textContent='--';$('qIeriD').textContent=casa?'':'Arriva con il firmware r16';return}
+ const D=G.days,today=D[D.length-1].d,ieri=dAdd(today,-1),sI=D.find(x=>x.d===ieri),cI=casa[ieri];
+ if(sI&&sI.k!=null&&cI>0){$('qIeri').textContent=Math.round(sI.k/cI*100)+'%';$('qIeriD').textContent=sI.k.toFixed(1).replace('.',',')+' su '+cI.toFixed(1).replace('.',',')+' kWh'}else{$('qIeri').textContent='--';$('qIeriD').textContent='dati non completi'}
+ let ks=0,kc=0,n=0;D.slice(-31,-1).forEach(x=>{if(x.k!=null&&casa[x.d]>0){ks+=x.k;kc+=casa[x.d];n++}});
+ if(n){$('q30').textContent=Math.round(ks/kc*100)+'%';$('q30D').textContent=ks.toFixed(0)+' su '+kc.toFixed(0)+' kWh ('+n+' giorn'+(n===1?'o':'i')+')'}else{$('q30').textContent='--';$('q30D').textContent='dati non completi'}}
 function renderDays(){const G=cg(),sv=$('gChart');if(!G){sv.innerHTML=`<text x="50%" y="50%" text-anchor="middle" fill="currentColor" opacity=".5" font-size="13">I consumi per giorno arrivano con il firmware r15</text>`;return}
- const D=G.days.slice(-30),last=D.length-1;
+ const D=G.days.slice(-30),last=D.length-1,casa0=arr31('consumi_casa','kwh');
  bars(sv,D.map(x=>x.k),D.map((x,i)=>{const dd=new Date(x.d+'T12:00:00');return (i===last||dd.getDay()===1)?String(dd.getDate()):''}),
-  {fmt:v=>v.toFixed(v<10?1:0).replace('.',','),col:i=>D[i].d===selDay?'var(--olive)':i===last?'#e8743b88':'#e8743b',tip:(i,v)=>dLbl(D[i].d)+': '+v.toFixed(2).replace('.',',')+' kWh'});
- sv._days=D}
+  {max:casa0?Math.max(0,...D.map(x=>casa0[x.d]||0)):0,fmt:v=>v.toFixed(v<10?1:0).replace('.',','),col:i=>D[i].d===selDay?'var(--olive)':i===last?'#e8743b88':'#e8743b',tip:(i,v)=>dLbl(D[i].d)+': '+v.toFixed(2).replace('.',',')+' kWh'});
+ sv._days=D;
+ const casa=arr31('consumi_casa','kwh'),met=arr31('meteo','tmed');$('gLegCasa').hidden=!casa;$('gLegT').hidden=!met;
+ const W=sv.clientWidth||320,H=sv.clientHeight||160,L=34,R=met?30:6,T=8,B=20,n=D.length,bw=(W-6-L)/n;
+ if(casa){const mx=Math.max(0.1,...D.map(x=>Math.max(x.k||0,casa[x.d]||0)))*1.1,top=Math.ceil(mx*10)/10,y=v=>T+(H-T-B)*(1-Math.min(v,top)/top);let g='';
+  D.forEach((x,i)=>{const c=casa[x.d];if(c>0){const hh=(H-T-B)-(y(c)-T);g+=`<rect x="${(L+i*bw+1).toFixed(1)}" y="${(H-B-hh).toFixed(1)}" width="${Math.max(1,bw-2).toFixed(1)}" height="${hh.toFixed(1)}" rx="2" fill="currentColor" opacity=".12" pointer-events="none"><title>Casa ${c.toFixed(1)} kWh</title></rect>`}});
+  sv.insertAdjacentHTML('afterbegin',g)}
+ if(met){const vs=D.map(x=>met[x.d]).filter(v=>v!=null);if(vs.length){let lo=Math.floor(Math.min(...vs)-1),hi=Math.ceil(Math.max(...vs)+1);if(hi-lo<4)hi=lo+4;
+  const y=v=>T+(H-T-B)*(1-(v-lo)/(hi-lo));let d='',pen=false,g='';
+  D.forEach((x,i)=>{const v=met[x.d];if(v==null){pen=false;return}d+=(pen?'L':'M')+(L+i*bw+bw/2).toFixed(1)+' '+y(v).toFixed(1);pen=true;g+=`<circle cx="${(L+i*bw+bw/2).toFixed(1)}" cy="${y(v).toFixed(1)}" r="2" fill="#4a86c5" pointer-events="none"/>`});
+  [lo,hi].forEach(v=>g+=`<text x="${W-2}" y="${y(v)+4}" text-anchor="end" font-size="10" fill="#4a86c5">${v}°</text>`);
+  sv.insertAdjacentHTML('beforeend',`<path d="${d}" fill="none" stroke="#4a86c5" stroke-width="2" pointer-events="none"/>`+g)}}
+ const mo=met&&met._o;$('gSub').textContent=(mo&&mo.ora!=null?'Fuori adesso '+fmt(+mo.ora)+' °C'+(mo.luogo?' a '+mo.luogo:'')+' · ':'')+'Tocca una barra per vedere le ore'}
 function renderHours(){if(!selDay){$('oBox').hidden=true;return}$('oBox').hidden=false;
  let o=null;try{o=JSON.parse(st.consumi_ore||'null')}catch(e){}
  const G=cg(),x=G&&G.days.find(z=>z.d===selDay);$('oTit').textContent=dLbl(selDay)+(x&&x.k!=null?' · '+x.k.toFixed(2).replace('.',',')+' kWh':'');
