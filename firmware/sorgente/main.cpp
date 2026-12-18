@@ -41,7 +41,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.18-r18"
+#define FW_VERSION "2026.12.18-r19"
 
 WebServer server(80);
 Preferences prefs;
@@ -365,6 +365,7 @@ unsigned long millTempMs = 0;
 bool tempRiserva = false;      // true se il controllo usa la temperatura della Mill
 float spInviato = NAN;         // ultimo obiettivo inviato alla Mill
 unsigned long millUltimoOk = 0, millUltimaMisura = 0, dgUltimoOk = 0;
+double millStimaWh = 0;   // Wh stimati dall'avvio con la Mill che non risponde (r19)
 double whOggi = 0, whIeri = 0;
 long eGiorno = 0;              // giorno a cui si riferisce whOggi
 
@@ -1785,11 +1786,14 @@ const uint16_t SETT_VER = 1;
 Settimana sett = {SETT_VER, false, 0, 0, 0, 0, 0, NAN, NAN, 0, 0};
 long ultimoResoconto = 0;   // giornoLocale() della domenica dell'ultimo resoconto inviato
 
-void settSalva() { prefs.putBytes("sett", &sett, sizeof(sett)); }
+bool cLeggi(const char *k, void *p, size_t n);
+void cScrivi(const char *k, const void *p, size_t n);
+// r19: settimana e storico a 10 minuti stanno nei file (come i consumi): in NVS i salvataggi a volte fallivano
+void settSalva() { cScrivi("sett", &sett, sizeof(sett)); }
 
 void settCarica() {
   Settimana s;
-  if (prefs.isKey("sett") && prefs.getBytes("sett", &s, sizeof(s)) == sizeof(s) && s.ver == SETT_VER) sett = s;
+  if (cLeggi("sett", &s, sizeof(s)) && s.ver == SETT_VER) sett = s;
   ultimoResoconto = prefs.getLong("resDay", 0);
 }
 
@@ -1828,19 +1832,19 @@ void storiaSalva() {
   if (!stCaricato) return;   // non sovrascrivere lo storico salvato prima di averlo ricaricato
   stBuf.ver = STORIA_VER; stBuf.conta = stConta; stBuf.ultimo = stUltimo;
   for (int k = 0; k < stConta; k++) { int i = stIdx(k); stBuf.temp[k] = stTemp[i]; stBuf.obj[k] = stObj[i]; stBuf.sc[k] = stSc[i]; }
-  prefs.putBytes("storia", &stBuf, sizeof(stBuf));
+  cScrivi("storia", &stBuf, sizeof(stBuf));
   stBufP.ultimo = stUltimo; stBufP.conta = stConta;
   for (int k = 0; k < stConta; k++) stBufP.pw[k] = stPw[stIdx(k)];
-  prefs.putBytes("storiaP", &stBufP, sizeof(stBufP));
+  cScrivi("storiaP", &stBufP, sizeof(stBufP));
 }
 
 // Tiene solo i campioni delle ultime 24 ore; i buchi fino ad adesso li riempie stChiudi() con null.
 void storiaCarica(time_t adesso) {
   stCaricato = true;
-  if (!prefs.isKey("storia") || prefs.getBytes("storia", &stBuf, sizeof(stBuf)) != sizeof(stBuf) || stBuf.ver != STORIA_VER ||
+  if (!cLeggi("storia", &stBuf, sizeof(stBuf)) || stBuf.ver != STORIA_VER ||
       stBuf.conta > ST_N || stBuf.conta == 0)
     return;
-  bool conPw = prefs.isKey("storiaP") && prefs.getBytes("storiaP", &stBufP, sizeof(stBufP)) == sizeof(stBufP) &&
+  bool conPw = cLeggi("storiaP", &stBufP, sizeof(stBufP)) &&
                stBufP.ultimo == stBuf.ultimo && stBufP.conta == stBuf.conta;
   int tenuti = 0;
   for (int k = 0; k < stBuf.conta; k++) {
@@ -2248,16 +2252,24 @@ void campiona() {
   float w = 0;
   if (ok && !inPausa)
     w = potenzaMill;   // current_power e' gia' la potenza effettiva (750 W al 50 %): non va moltiplicata per il segnale
+  // r19: se la Mill non risponde (fino a 2 ore) continua a scaldare con l'ultima impostazione: si conta con l'ultima potenza letta
+  // solo se stava scaldando e la stanza non e' sopra l'obiettivo
+  static unsigned long ultimoConto = 0;
+  bool stima = !ok && stato == RISCALDA && millUltimaMisura && millis() - millUltimaMisura < 7200000UL &&
+               !isnan(tempStanza) && tempStanza <= obiettivo();
+  if (stima) w = potenzaMill;
   potenzaUtile = w;
-  if (ok) {
-    if (millUltimaMisura) {
-      double inc = w * (min(millis() - millUltimaMisura, 180000UL) / 3600000.0);
+  if (ok || stima) {
+    if (ultimoConto) {
+      double inc = w * (min(millis() - ultimoConto, 180000UL) / 3600000.0);
       whOggi += inc;
       sett.wh += inc;
       consumiAggiungi(inc);
+      if (stima) millStimaWh += inc;
     }
-    millUltimaMisura = millis();
+    ultimoConto = millis();
   }
+  if (ok) millUltimaMisura = millis();
   // --- velocita' di salita della stanza (stufa che scalda davvero, senza riduzioni)
   if (attivo) velocitaMisura(millVistaMs && millis() - millVistaMs < 180000UL && fresca && !tempRiserva && stato == RISCALDA && !limRidottaOn, tempStanza, obiettivo());
 
@@ -2393,6 +2405,7 @@ void diagJson(JsonDocument &d) {
   nvs_stats_t ns; if (nvs_get_stats(NULL, &ns) == ESP_OK) { d["nvs_liberi"] = ns.free_entries; d["nvs_totali"] = ns.total_entries; }
   if (fsOk) d["file_kb_liberi"] = (LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024;
   d["salva_err"] = salvaErr;
+  d["mill_stima_wh"] = lround(millStimaWh);
 }
 
 String durataTesto(unsigned long s) {
