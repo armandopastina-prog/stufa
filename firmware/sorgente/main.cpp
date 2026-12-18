@@ -26,6 +26,9 @@
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_task_wdt.h"
+#include "esp_core_dump.h"
+#include <LittleFS.h>
+#include "nvs.h"
 #include <Update.h>
 // Build pubblica (firmware su GitHub): config senza segreti, che vengono letti dalla memoria dell'ESP32
 #ifdef BUILD_PUBBLICA
@@ -38,7 +41,7 @@
 #include <functional>
 
 // Versione del firmware: incrementala a ogni build caricata
-#define FW_VERSION "2026.12.17-r16"
+#define FW_VERSION "2026.12.18-r18"
 
 WebServer server(80);
 Preferences prefs;
@@ -250,9 +253,8 @@ void erroreRisolto(const char *parte) {
   }
 }
 
-// ---------------------------------------------------------------- VACANZA, AVVIO ANTICIPATO, FINESTRA, CONSUMI
-float antigelo = 7.0;          // obiettivo durante la vacanza
-String vacanzaFino;            // "" = off, altrimenti "AAAA-MM-GG" (ultimo giorno di vacanza, compreso)
+// ---------------------------------------------------------------- ANTIGELO, AVVIO ANTICIPATO, FINESTRA, CONSUMI
+float antigelo = 7.0;          // obiettivo con la stufa spenta o in pausa per potenza
 bool anticipoOn = true;        // avvio anticipato
 bool finestraOn = true;        // rilevamento finestra aperta
 float allarmeMin = 15.0;       // avviso Telegram sotto questa temperatura
@@ -271,13 +273,6 @@ String oggiISO() {
 
 // "2026-12-27" -> "27/12/2026"
 String dataIt(const String &d) { return d.length() == 10 ? d.substring(8) + "/" + d.substring(5, 7) + "/" + d.substring(0, 4) : d; }
-
-// Senza ora sincronizzata la vacanza impostata resta valida.
-bool inVacanza() {
-  if (vacanzaFino.isEmpty()) return false;
-  String oggi = oggiISO();
-  return oggi.isEmpty() || oggi <= vacanzaFino;
-}
 
 // Velocita' di riscaldamento della stanza (°C/ora): media degli ultimi riscaldamenti continui >= 20 minuti
 float velocita = 1.0;
@@ -329,7 +324,7 @@ bool prossimaDiversa(char &attuale, int &minutiMancanti, char &modo, long &id, i
 void aggiornaAnticipo() {
   modoAttuale();   // chiude la sostituzione se e' cambiata la fascia
   char att = 0, m = 0; int mm = 0, ora = 0; long id = -1;
-  bool possibile = anticipoOn && attivo && !stufaSpenta && !pausaLimiteAttiva() && !sostituisci && !inVacanza() && prossimaDiversa(att, mm, m, id, ora) &&
+  bool possibile = anticipoOn && attivo && !stufaSpenta && !pausaLimiteAttiva() && !sostituisci && prossimaDiversa(att, mm, m, id, ora) &&
                    tempModo(m) > tempModo(att);
   bool prima = anticipoInCorso;
   if (!possibile) { anticipoInCorso = false; anticipoId = -1; }
@@ -345,11 +340,10 @@ void aggiornaAnticipo() {
     Serial.printf("[ANTICIPO] %s\n", anticipoInCorso ? (String(nomeModo(anticipoModo)) + " alle " + hhmm(anticipoOra)).c_str() : "terminato");
 }
 
-// Obiettivo effettivo: spenta (antigelo) > vacanza > avvio anticipato > programma/sostituzione
+// Obiettivo effettivo: spenta (antigelo) > pausa per potenza > avvio anticipato > programma/sostituzione
 float obiettivo() {
   if (stufaSpenta) return antigelo;   // spenta: scalda solo se la stanza scende sotto l'antigelo
   if (pausaLimiteAttiva()) return antigelo;   // casa oltre il limite di potenza: pausa (resta l'antigelo)
-  if (inVacanza()) return antigelo;
   if (anticipoInCorso) return tempModo(anticipoModo);
   return targetAttuale();
 }
@@ -405,7 +399,9 @@ void dgRicrea() {
   dgClientP->setHandshakeTimeout(8);    // secondi
 }
 
+bool dgDaRicreare = false;   // il client va ricreato: lo fa dgBegin, quando nessun HTTPClient lo usa piu'
 void dgBegin(HTTPClient &http, const String &path) {
+  if (dgDaRicreare || !dgClientP) { dgDaRicreare = false; dgRicrea(); }
   http.setConnectTimeout(5000);
   http.setTimeout(8000);
   http.begin(dgClient, dirigeraUrl(path));
@@ -540,7 +536,9 @@ bool leggiTemperatura() {
     dgRegistraErrore("HTTP " + String(rc) + " " + (rc <= 0 ? http.errorToString(rc) : String()) +
                      (tls[0] ? String(" TLS: ") + tls : String()) + " dopo " + String(millis() - t0) + " ms");
     segnalaErrore("DIRIGERA", "DIRIGERA sensore HTTP " + String(rc)); http.end();
-    if (rc <= 0) dgRicrea();   // errore di rete: client nuovo per il prossimo tentativo
+    // errore di rete: client nuovo per il prossimo tentativo. Non qui: l'HTTPClient locale tiene ancora il puntatore
+    // al client e lo usa nel distruttore (r16: panic alle 23:05 del 17/12 per questo).
+    if (rc <= 0) dgDaRicreare = true;
     return false;
   }
 
@@ -646,10 +644,9 @@ bool millGet(const char *path, JsonDocument &doc) {
   return ok;
 }
 
-// Funzioni extra della Mill: potenza massima (%), blocco bambini, finestra aperta interna
+// Funzioni extra della Mill: potenza massima (%), finestra aperta interna
 int potNormale = 90;        // potenza massima "normale" della Mill (%), salvata
 int millPotPct = -1;        // potenza massima impostata ora sulla Mill (%)
-int millBlocco = -1;        // blocco bambini: 1/0, -1 = non ancora letto
 bool millConfigOk = false;  // configurazione iniziale letta
 
 bool millPotenza(int pct) {
@@ -657,11 +654,7 @@ bool millPotenza(int pct) {
   if (!millPost("/limited-heating-power", b)) return false;
   millPotPct = pct; return true;
 }
-bool millImpostaBlocco(bool on) {
-  if (!millPost("/child-lock", on ? "{\"value\":true}" : "{\"value\":false}")) return false;
-  millBlocco = on ? 1 : 0; return true;
-}
-// All'avvio (e finche' non riesce): legge potenza massima e blocco, spegne la finestra aperta interna della Mill
+// All'avvio (e finche' non riesce): legge la potenza massima, spegne la finestra aperta interna della Mill
 // (la rileva gia' l'ESP32 con il termometro della stanza: due rilevamenti farebbero pause doppie).
 bool limRidotta();
 bool millApplicaPotenza();
@@ -674,8 +667,6 @@ void millConfigura() {
   millPotPct = p;
   if (!prefs.isKey("potNorm")) { potNormale = p; prefs.putInt("potNorm", p); }
   else millApplicaPotenza();   // es. riavvio durante una riduzione
-  d.clear();
-  if (millGet("/child-lock", d)) millBlocco = (d["value"] | false) ? 1 : 0;
   d.clear();
   if (millGet("/open-window", d) && (d["enabled"] | false)) {
     d.remove("status"); d.remove("active_now");
@@ -1020,7 +1011,6 @@ String testoStato() {
   s += "\nModalità: " + String(nomeModo(modo)) + " " + String(tempModo(modo), 1) + " °C";
   if (sostituisci) s += " (sostituita fino al prossimo cambio)";
   if (stufaSpenta) s += " (non usata: stufa spenta)";
-  if (inVacanza()) s += "\nVacanza fino al " + dataIt(vacanzaFino) + " compreso: antigelo " + String(antigelo, 1) + " °C";
   if (anticipoInCorso)
     s += "\nAvvio anticipato: già a " + String(tempModo(anticipoModo), 1) + " °C per " + nomeModo(anticipoModo) + " delle " + hhmm(anticipoOra);
   if (finestraAttiva) {
@@ -1048,11 +1038,10 @@ const char *TG_AIUTO =
   "Limite - potenza della casa e stato del limite; Limite on/off - attiva o spegne la pausa per potenza\n"
   "Soglia 3200 / Rientro 2800 - watt della casa oltre cui la stufa si riduce (poi pausa) / sotto cui riparte\n"
   "Pid on/off - potenza dosata sul termometro (on) o vecchio acceso/spento (off); Pid - stato\n"
-  "Blocco on/off - blocco bambini dei tasti della stufa; Potenza 90 - potenza massima normale della stufa (%)\n"
+  "Potenza 90 - potenza massima normale della stufa (%)\n"
   "Comfort 21 / Sonno 17.5 / Assente 16 - cambia la temperatura della modalità\n"
   "Auto off / Auto on - spegne o riaccende il controllo automatico\n"
-  "Vacanza AAAA-MM-GG / Vacanza off - solo antigelo fino a quel giorno compreso\n"
-  "Antigelo 7 - temperatura durante la vacanza\n"
+  "Antigelo 7 - temperatura minima con la stufa spenta\n"
   "Consumi - notte, oggi, ieri, mese e stima di fine mese\n"
   "Riepilogo on/off - messaggio dei consumi ogni mattina alle 10\n"
   "Posizione Nome del comune - per la temperatura esterna (Open-Meteo)\n"
@@ -1074,6 +1063,8 @@ String cmdConsumiGiorno(const String &v);
 extern bool cPubblicaGiorni, cPubblicaOre, cPubblicaAltri;
 String cmdPosizione(const String &v);
 String testoMeteo();
+void posizioneLoop();
+extern int cUltimaOra;
 void consumiSalvaGiorni();
 void consumiSalvaOre();
 String testoDiagnostica();
@@ -1084,7 +1075,6 @@ String cmdRiavvia();
 String testoCasa();
 extern String limDaOra;
 int stufaWOra();
-String cmdBlocco(String v);
 String cmdPid(String v);
 String pidJson();
 extern bool pidOn, pidUsato;
@@ -1106,30 +1096,6 @@ bool leggiNumero(String v, float &x) {
   if (v.isEmpty() || !(isDigit(v[0]) || v[0] == '-' || v[0] == '.')) return false;
   x = v.toFloat();
   return true;
-}
-
-// v = "off" oppure "AAAA-MM-GG"
-String cmdVacanza(String v) {
-  v.trim(); v.toLowerCase();
-  if (v.isEmpty())
-    return esito(true, vacanzaFino.length() ? "Vacanza fino al " + dataIt(vacanzaFino) + " compreso, antigelo " + String(antigelo, 1) + " °C."
-                                            : String("Vacanza non attiva. Scrivi: vacanza AAAA-MM-GG"));
-  if (v == "off" || v == "no") {
-    vacanzaFino = ""; prefs.remove("vac"); ultimoPoll = 0; aggiornaAnticipo();
-    return esito(true, "Vacanza annullata: la stufa segue il programma.");
-  }
-  bool forma = v.length() == 10 && v[4] == '-' && v[7] == '-';
-  for (int i : {0, 1, 2, 3, 5, 6, 8, 9}) if (forma && !isDigit(v[i])) forma = false;
-  if (!forma) return esito(false, "Data non valida: usa AAAA-MM-GG (es. 2026-12-27) oppure off.");
-  int a = v.substring(0, 4).toInt(), m = v.substring(5, 7).toInt(), g = v.substring(8, 10).toInt();
-  const int giorniMese[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
-  int maxG = m >= 1 && m <= 12 ? giorniMese[m - 1] + (m == 2 && a % 4 == 0 && (a % 100 != 0 || a % 400 == 0)) : 0;
-  if (a < 2024 || a > 2099 || g < 1 || g > maxG) return esito(false, "Data non valida: " + v + ".");
-  String oggi = oggiISO();
-  if (oggi.length() && v < oggi) return esito(false, "La data " + dataIt(v) + " è già passata.");
-  vacanzaFino = v; prefs.putString("vac", v); ultimoPoll = 0; aggiornaAnticipo();
-  return esito(true, "Vacanza fino al " + dataIt(v) + " compreso: antigelo " + String(antigelo, 1) +
-                         " °C. Dal giorno dopo alle 00:00 torna il programma.");
 }
 
 String cmdAntigelo(const String &v) {
@@ -1205,8 +1171,6 @@ String eseguiComando(String testo) {
     return testoStato();
   } else if (parola == "pid") {
     return cmdPid(valore);
-  } else if (parola == "blocco") {
-    return cmdBlocco(valore);
   } else if (parola == "potenza" && valore.length()) {
     return cmdPotenzaMax(valore);
   } else if (parola == "limite") {
@@ -1241,8 +1205,6 @@ String eseguiComando(String testo) {
   } else if (parola == "auto" && (valore == "off" || valore == "on")) {
     impostaAttivo(valore == "on");
     return attivo ? "Controllo automatico riacceso." : "Controllo automatico spento: la stufa segue il programma dell'app Mill.";
-  } else if (parola == "vacanza") {
-    return cmdVacanza(valore);
   } else if (parola == "antigelo") {
     return valore.isEmpty() ? "Antigelo: " + String(antigelo, 1) + " °C." : cmdAntigelo(valore);
   } else if (parola == "prezzo") {
@@ -1261,6 +1223,9 @@ String eseguiComando(String testo) {
     return cmdPosizione(valore);
   } else if (parola == "meteo") {
     return testoMeteo();
+  } else if (parola == "provaora") {   // prova: al prossimo minuto esegue il cambio d'ora (salva e pubblica)
+    struct tm t; if (!oraLocale(t)) return "Ora non sincronizzata.";
+    cUltimaOra = (t.tm_hour + 23) % 24; return "Cambio d'ora simulato entro un minuto.";
   } else if (parola == "diagnostica") {
     return testoDiagnostica();
   } else if (parola == "resoconto") {
@@ -1575,7 +1540,6 @@ void mqPubblicaSeServe() {
   String sComfort = String(tComfort, 1), sSonno = String(tSonno, 1), sAssente = String(tAssente, 1);
   String sProssimo = prossimoCambio();
   String sProg = programmaJson();
-  String sVacanza = vacanzaFino.length() ? vacanzaFino : String("off");
   String sAntigelo = String(antigelo, 1), sVelocita = String(velocita, 2), sAllarme = String(allarmeMin, 1);
   char sCons[200];
   snprintf(sCons, sizeof(sCons), "{\"oggi_kwh\":%.3f,\"ieri_kwh\":%.3f,\"oggi_eur\":%.2f,\"ieri_eur\":%.2f,\"potenza_w\":%ld,\"prezzo\":%.3f}",
@@ -1598,7 +1562,6 @@ void mqPubblicaSeServe() {
   d["auto"] = attivo ? "on" : "off";
   d["prossimo"] = sProssimo;
   d["termometro"] = sensorName;
-  d["vacanza"] = sVacanza;
   d["antigelo"] = serialized(sAntigelo);
   d["anticipo"] = anticipoOn ? "on" : "off";
   d["anticipo_in_corso"] = anticipoInCorso ? 1 : 0;
@@ -1607,13 +1570,12 @@ void mqPubblicaSeServe() {
   d["finestra"] = finestraAttiva ? 1 : 0;
   d["allarme_min"] = serialized(sAllarme);
   d["limite_pausa"] = pausaLimiteAttiva() ? 1 : 0;
-  d["blocco"] = millBlocco;
   d["stufa_w"] = stufaWOra();
   d["fonte_temp"] = tempRiserva ? "mill" : "timmerflotte";
   String firma; serializeJson(d, firma);
   firma += sProg;
   firma += String(limiteOn) + sogliaW + '/' + rientroW + (pausaLimiteAttiva() ? limDaOra : String());   // senza la fonte della misura
-  firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + millBlocco + '/' + tempRiserva + '/' + stufaWOra() / 50 + '/' + pidOn + pidUsato + pidPct;
+  firma += String(limRidottaOn) + millPotPct + '/' + potNormale + '/' + tempRiserva + '/' + stufaWOra() / 50 + '/' + pidOn + pidUsato + pidPct;
   firma += sCons;
 
   if (mqStatoCambiato) { mqStatoCambiato = false; mqForzaPubblica = true; }
@@ -1632,7 +1594,6 @@ void mqPubblicaSeServe() {
   pub("stufa", sStufa);
   pub("spenta", stufaSpenta ? "1" : "0");
   pub("limite", sLimite);
-  if (millBlocco >= 0) pub("blocco", millBlocco ? "1" : "0");
   pub("stufa_w", String(stufaWOra()));
   pub("pid", pidJson());
   pub("sostituita", sostituisci ? "1" : "0");
@@ -1642,7 +1603,6 @@ void mqPubblicaSeServe() {
   pub("auto", attivo ? "on" : "off");
   pub("prossimo", sProssimo);
   pub("programma", sProg);
-  pub("vacanza", sVacanza);
   pub("antigelo", sAntigelo);
   pub("anticipo", anticipoOn ? "on" : "off");
   pub("velocita", sVelocita);
@@ -1697,14 +1657,12 @@ void mqRicevuto(char *topic, byte *payload, unsigned int len) {
     risposta = (a == "on" || a == "off") ? eseguiComando("auto " + a) : "Valore non valido: usa on o off.";
   }
   else if (t == "set/programma") risposta = mqImpostaProgramma(v);
-  else if (t == "set/vacanza") risposta = cmdVacanza(v);
   else if (t == "set/antigelo") risposta = cmdAntigelo(v);
   else if (t == "set/anticipo") risposta = cmdAnticipo(v);
   else if (t == "set/finestra_on") risposta = cmdFinestra(v);
   else if (t == "set/prezzo") risposta = cmdPrezzo(v);
   else if (t == "set/allarme_min") risposta = cmdAllarme(v);
   else if (t == "set/limite_on") risposta = cmdLimiteOn(v);
-  else if (t == "set/blocco") risposta = cmdBlocco(v);
   else if (t == "set/pid") risposta = cmdPid(v);
   else if (t == "set/potenza_pct") risposta = cmdPotenzaMax(v);
   else if (t == "set/soglia_w") risposta = cmdSoglia(v, false);
@@ -1766,6 +1724,10 @@ void mqLoop() {
     mqtt.publish(lwt.c_str(), "1", true);
     mqtt.subscribe(mqTopic("cmd").c_str(), 1);
     mqtt.subscribe(mqTopic("set/#").c_str(), 1);
+    if (!prefs.isKey("r18Pul")) {   // una volta: toglie dal broker i topic retained di blocco bambini e vacanza (funzioni tolte)
+      bool a = mqtt.publish(mqTopic("blocco").c_str(), "", true), b = mqtt.publish(mqTopic("vacanza").c_str(), "", true);
+      if (a && b) prefs.putBool("r18Pul", true);
+    }
     if (!prefs.isKey("presPul")) {   // una volta: toglie dal broker i vecchi topic retained della presenza (funzione rimossa)
       bool a = mqtt.publish(mqTopic("presenza").c_str(), "", true), b = mqtt.publish(mqTopic("presenza_on").c_str(), "", true);
       if (a && b) prefs.putBool("presPul", true);
@@ -1780,7 +1742,7 @@ void mqLoop() {
   }
 }
 
-// ---------------------------------------------------------------- OGNI MINUTO: storico, finestra, consumi, vacanza, avvisi
+// ---------------------------------------------------------------- OGNI MINUTO: storico, finestra, consumi, avvisi
 unsigned long ultimoMinuto = 0, ultimoSalvataggio = 0;
 unsigned long freddoDa = 0;
 bool freddoAvvisato = false, millAvvisato = false, dgAvvisato = false;
@@ -1951,6 +1913,31 @@ long cOreRichiesto = 0; unsigned long cOreRichiestoMs = 0;   // giorno chiesto c
 int cUltimaOra = -1;
 float cOraAcc = 0;   // Wh dell'ora in corso non ancora interi
 
+// r17: gli storici dei consumi stanno in file (partizione spiffs, LittleFS), non piu' in NVS:
+// con la r16 l'NVS era pieno e i salvataggi fallivano senza errore. Al primo avvio i dati in NVS vengono spostati.
+bool fsOk = false, fsProvato = false;
+String salvaErr;   // ultimo salvataggio non riuscito (diagnostica)
+bool fsMonta() { if (!fsProvato) { fsProvato = true; fsOk = LittleFS.begin(true); if (!fsOk) salvaErr = "LittleFS non montato"; } return fsOk; }
+bool cLeggi(const char *k, void *p, size_t n) {
+  if (fsMonta()) {
+    String nome = String("/") + k;
+    if (LittleFS.exists(nome)) { File f = LittleFS.open(nome, "r"); size_t r = f ? f.read((uint8_t *)p, n) : 0; if (f) f.close(); return r == n; }
+  }
+  if (prefs.isKey(k)) {   // dati della r15/r16 in NVS: li legge, poi li sposta nel file
+    bool ok = prefs.getBytes(k, p, n) == n;
+    if (ok && fsOk) { File f = LittleFS.open(String("/") + k, "w"); if (f) { bool scritto = f.write((const uint8_t *)p, n) == n; f.close(); if (scritto) prefs.remove(k); } }
+    return ok;
+  }
+  return false;
+}
+void cScrivi(const char *k, const void *p, size_t n) {
+  if (!fsMonta()) return;
+  File f = LittleFS.open(String("/") + k, "w");
+  bool ok = f && f.write((const uint8_t *)p, n) == n;
+  if (f) f.close();
+  if (!ok) salvaErr = String("file ") + k + " non salvato";
+}
+
 // r16: finestre di 31 giorni (l'ultima riga = oggi) per fasce, casa e meteo
 template <int K> struct Fin31 {
   uint16_t ver; int32_t ultimo; uint16_t v[31][K];
@@ -1960,10 +1947,10 @@ template <int K> struct Fin31 {
     while (ultimo < g) { memmove(v, v + 1, sizeof(v) - sizeof(v[0])); for (auto &x : v[30]) x = C_NULLO; ultimo++; }
   }
   uint16_t *riga(long g) { long i = g - (ultimo - 30); return i >= 0 && i < 31 ? v[i] : nullptr; }
-  void carica(const char *k, long g) { if (!prefs.isKey(k) || prefs.getBytes(k, this, sizeof(*this)) != sizeof(*this) || ver != 1) azzera(g); avanza(g); }
-  void salva(const char *k) { prefs.putBytes(k, this, sizeof(*this)); }
+  void carica(const char *k, long g) { if (!cLeggi(k, this, sizeof(*this)) || ver != 1) azzera(g); avanza(g); }
+  void salva(const char *k) { cScrivi(k, this, sizeof(*this)); }
 };
-Fin31<4> cFasce;   // Wh in Comfort, Sonno, Assente, altro (spenta, vacanza, controllo spento)
+Fin31<4> cFasce;   // Wh in Comfort, Sonno, Assente, altro (spenta o controllo spento)
 Fin31<2> cCasa;    // Wh della casa (dal contatore del misuratore), minuti con il misuratore raggiungibile
 Fin31<3> cMeteo;   // temperatura esterna media, minima, massima (decimi di grado + 1000)
 float fasciaAcc[4] = {0, 0, 0, 0};
@@ -1977,12 +1964,12 @@ long consumiGiornoWh(long g, long oggi);
 
 void consumiSalvaGiorni() {
   if (!cCaricati) return;
-  prefs.putBytes("cGiorni", &cGiorni, sizeof(cGiorni));
+  cScrivi("cGiorni", &cGiorni, sizeof(cGiorni));
   cFasce.salva("cFasce"); cCasa.salva("cCasa"); cMeteo.salva("cMeteo");
   if (casaContPrec >= 0) prefs.putLong("cCont", casaContPrec);
 }
 
-void consumiSalvaOre() { if (cCaricati) prefs.putBytes("cOre", &cOre, sizeof(cOre)); }
+void consumiSalvaOre() { if (cCaricati) cScrivi("cOre", &cOre, sizeof(cOre)); }
 
 // Sposta la finestra dei giorni fino a g (i giorni saltati restano senza dati)
 void cgAvanza(long g) {
@@ -2001,11 +1988,11 @@ uint16_t *coRiga(long g, bool crea) {
 
 void consumiCarica(long oggi) {
   cCaricati = true;
-  if (!prefs.isKey("cGiorni") || prefs.getBytes("cGiorni", &cGiorni, sizeof(cGiorni)) != sizeof(cGiorni) || cGiorni.ver != 1) {
+  if (!cLeggi("cGiorni", &cGiorni, sizeof(cGiorni)) || cGiorni.ver != 1) {
     cGiorni.ver = 1; cGiorni.ultimo = 0; cgAvanza(oggi);
     if (eGiorno == oggi && whIeri > 0) *cgCella(oggi - 1) = (uint16_t)min(lround(whIeri), 65000L);   // dalla versione precedente
   }
-  if (!prefs.isKey("cOre") || prefs.getBytes("cOre", &cOre, sizeof(cOre)) != sizeof(cOre) || cOre.ver != 1) {
+  if (!cLeggi("cOre", &cOre, sizeof(cOre)) || cOre.ver != 1) {
     cOre.ver = 1; for (auto &g : cOre.giorno) g = 0;
   }
   cgAvanza(oggi);
@@ -2026,9 +2013,9 @@ void consumiAggiungi(double inc) {
   cOraAcc += inc;
   int intero = (int)cOraAcc; cOraAcc -= intero;
   if (intero > 0) r[t.tm_hour] = (uint16_t)min((r[t.tm_hour] == C_NULLO ? 0 : r[t.tm_hour]) + intero, 65000);
-  // fascia in corso: quella del programma o della sostituzione; "altro" se spenta, in vacanza o col controllo spento
+  // fascia in corso: quella del programma o della sostituzione; "altro" se spenta o col controllo spento
   char m = modoAttuale();
-  int f = (stufaSpenta || inVacanza() || !attivo) ? 3 : m == 'C' ? 0 : m == 'S' ? 1 : 2;
+  int f = (stufaSpenta || !attivo) ? 3 : m == 'C' ? 0 : m == 'S' ? 1 : 2;
   cFasce.avanza(g);
   if (uint16_t *rf = cFasce.riga(g)) {
     fasciaAcc[f] += inc; int fi = (int)fasciaAcc[f]; fasciaAcc[f] -= fi;
@@ -2205,6 +2192,7 @@ String cmdRiepilogo(String v) {
 }
 
 // Ogni minuto: cambio d'ora (salva e pubblica), ritorno a oggi del dettaglio orario, meteo, riepilogo delle 10
+String panicInfo();
 void consumiOraLoop() {
   struct tm t; long g = giornoLocale();
   if (!g || !oraLocale(t)) return;
@@ -2283,15 +2271,6 @@ void campiona() {
   // scrittura in flash al massimo ogni 30 minuti (usura)
   if (millis() - ultimoSalvataggio >= 30 * 60000UL) salvaTutto();
   consumiOraLoop();
-
-  // --- vacanza finita: dal giorno dopo l'ultimo torna al programma
-  if (vacanzaFino.length()) {
-    String oggi = oggiISO();
-    if (oggi.length() && oggi > vacanzaFino) {
-      vacanzaFino = ""; prefs.remove("vac"); ultimoPoll = 0;
-      tgAvvisa("Vacanza finita: la stufa torna a seguire il programma.");
-    }
-  }
 
   // --- storico ogni 10 minuti
   time_t adesso = time(nullptr);
@@ -2410,6 +2389,10 @@ void diagJson(JsonDocument &d) {
   d["mqtt_reconnects"] = mqRiconnessioni;
   d["last_err"] = ultimoErroreTesto();
   d["last_err_age_s"] = ultimoErroreEta();
+  d["panic"] = panicInfo();
+  nvs_stats_t ns; if (nvs_get_stats(NULL, &ns) == ESP_OK) { d["nvs_liberi"] = ns.free_entries; d["nvs_totali"] = ns.total_entries; }
+  if (fsOk) d["file_kb_liberi"] = (LittleFS.totalBytes() - LittleFS.usedBytes()) / 1024;
+  d["salva_err"] = salvaErr;
 }
 
 String durataTesto(unsigned long s) {
@@ -2560,15 +2543,16 @@ void aggRegistraEsito(const String &err) {
 
 // ---------------------------------------------------------------- METEO (Open-Meteo, senza chiave)
 // La posizione (comune, lat, lon) e' solo in NVS: impostata da Telegram con "posizione Nome".
-bool meteoGet(const String &url, JsonDocument &d, String &err) {
-  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) tgReset();   // libera memoria per il TLS (Telegram si ricollega)
-  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) { err = "memoria insufficiente per la connessione sicura"; return false; }
+bool meteoGet(const String &url, JsonDocument &d, const JsonDocument &filtro, String &err) {
+  // libera memoria per il TLS: chiude Telegram e hub (si ricollegano da soli). Mai dentro un comando: solo dal ciclo principale.
+  tgReset(); if (dgClientP) dgClientP->stop();
+  if (ESP.getMaxAllocHeap() < AGG_BLOCCO_MIN) { err = "memoria insufficiente per la connessione sicura (" + String(ESP.getMaxAllocHeap()) + ")"; return false; }
   WiFiClientSecure c; c.setCACert(CA_AGGIORNA); c.setHandshakeTimeout(10);
   HTTPClient http; http.useHTTP10(true); http.setConnectTimeout(8000); http.setTimeout(10000);
   if (!http.begin(c, url)) { err = "indirizzo non valido"; return false; }
   int rc = http.GET();
   if (rc != 200) { err = httpErrore(rc); http.end(); return false; }
-  DeserializationError e = deserializeJson(d, http.getStream());
+  DeserializationError e = deserializeJson(d, http.getStream(), DeserializationOption::Filter(filtro));
   http.end();
   if (e) { err = String("risposta non valida: ") + e.c_str(); return false; }
   return true;
@@ -2585,8 +2569,9 @@ void meteoLeggi() {
   char url[330];
   snprintf(url, sizeof(url), "https://api.open-meteo.com/v1/forecast?latitude=%.4f&longitude=%.4f&current=temperature_2m"
            "&daily=temperature_2m_mean,temperature_2m_min,temperature_2m_max&past_days=1&forecast_days=1&timezone=Europe%%2FRome", meteoLat, meteoLon);
-  JsonDocument d; String err;
-  if (!meteoGet(url, d, err)) { meteoErr = err; Serial.printf("[METEO] %s\n", err.c_str()); return; }
+  JsonDocument d, filtro; String err;
+  filtro["current"]["temperature_2m"] = true; filtro["daily"] = true;
+  if (!meteoGet(url, d, filtro, err)) { meteoErr = err; Serial.printf("[METEO] %s\n", err.c_str()); return; }
   if (d["current"]["temperature_2m"].is<float>()) meteoOra = d["current"]["temperature_2m"].as<float>();
   JsonArray tt = d["daily"]["time"];
   long oggi = giornoLocale(); if (oggi) cMeteo.avanza(oggi);
@@ -2599,12 +2584,40 @@ void meteoLeggi() {
   meteoDaLeggere = false; meteoErr = ""; cPubblicaAltri = true;
 }
 
+String posRichiesta;   // comune da cercare (dal comando posizione)
+String posizioneSalva(JsonDocument &d);
 String cmdPosizione(const String &v) {
   if (v.isEmpty()) return meteoLuogo.length() ? "Posizione per il meteo: " + meteoLuogo + ". Per cambiarla: posizione Nome del comune"
                                               : String("Posizione non impostata. Scrivi: posizione Nome del comune");
-  JsonDocument d; String err;
-  if (!meteoGet("https://geocoding-api.open-meteo.com/v1/search?count=1&language=it&format=json&countryCode=IT&name=" + urlCodifica(v), d, err))
-    return esito(false, "Ricerca del comune non riuscita: " + err + ". Riprova tra poco.");
+  if (v.length() > 60) return esito(false, "Nome del comune troppo lungo.");
+  posRichiesta = v;
+  return "Cerco " + v + "... ti rispondo tra pochi secondi.";
+}
+
+// Ricerca del comune (dal ciclo principale): fino a 3 tentativi, poi risponde su Telegram e MQTT
+void posizioneLoop() {
+  if (posRichiesta.isEmpty()) return;
+  String v = posRichiesta; posRichiesta = "";
+  String testo;
+  for (int tentativo = 1; tentativo <= 3 && testo.isEmpty(); tentativo++) {
+    esp_task_wdt_reset();
+    JsonDocument d, filtro; String err;
+    JsonObject fr = filtro["results"].add<JsonObject>();
+    fr["name"] = true; fr["latitude"] = true; fr["longitude"] = true; fr["admin1"] = true; fr["admin2"] = true;
+    if (meteoGet("https://geocoding-api.open-meteo.com/v1/search?count=1&language=it&format=json&countryCode=IT&name=" + urlCodifica(v), d, filtro, err)) {
+      testo = posizioneSalva(d);
+    } else {
+      Serial.printf("[POSIZIONE] tentativo %d: %s\n", tentativo, err.c_str());
+      if (tentativo == 3) testo = esito(false, "Ricerca del comune non riuscita dopo 3 tentativi: " + err + ". Riprova tra qualche minuto.");
+      else { esp_task_wdt_reset(); delay(3000); }
+    }
+  }
+  esp_task_wdt_reset();
+  tgAvvisa(testo);
+  if (mqtt.connected()) mqRispondi(testo);
+}
+
+String posizioneSalva(JsonDocument &d) {
   JsonObject r = d["results"][0];
   if (r.isNull() || !r["latitude"].is<float>()) return esito(false, "Comune non trovato in Italia: controlla il nome.");
   String nome = r["name"] | "";
@@ -2613,7 +2626,7 @@ String cmdPosizione(const String &v) {
   meteoLat = r["latitude"]; meteoLon = r["longitude"]; meteoLuogo = nome.substring(0, 40);
   prefs.putFloat("metLat", meteoLat); prefs.putFloat("metLon", meteoLon); prefs.putString("metNome", meteoLuogo);
   meteoDaLeggere = true; meteoProvaMs = 0; meteoOra = NAN;
-  return esito(true, "Posizione impostata: " + meteoLuogo + (prov.length() ? " (" + prov + ")" : String()) + ". La temperatura esterna arriva entro un minuto.");
+  return esito(true, "Posizione impostata: " + meteoLuogo + (prov.length() ? " (" + prov + ")" : String()) + ". La temperatura esterna arriva entro un paio di minuti.");
 }
 
 String testoMeteo() {
@@ -2626,6 +2639,29 @@ String testoMeteo() {
   }
   if (meteoErr.length()) s += "\nUltimo errore: " + meteoErr;
   return s;
+}
+
+// Riassunto dell'ultimo core dump (salvato in flash dal panic): task, indirizzo, causa e backtrace
+String panicInfo() {
+  static String cache; static bool letto = false;
+  if (letto) return cache;
+  letto = true;
+  esp_core_dump_summary_t *s = (esp_core_dump_summary_t *)malloc(sizeof(esp_core_dump_summary_t));
+  if (!s) return cache;
+  if (esp_core_dump_get_summary(s) == ESP_OK) {
+    char b[24];
+    cache = String("task ") + s->exc_task;
+    snprintf(b, sizeof(b), " pc 0x%08x", (unsigned)s->exc_pc); cache += b;
+    snprintf(b, sizeof(b), " causa %u", (unsigned)s->ex_info.exc_cause); cache += b;
+    snprintf(b, sizeof(b), " vaddr 0x%08x", (unsigned)s->ex_info.exc_vaddr); cache += b;
+    cache += " bt";
+    for (uint32_t i = 0; i < s->exc_bt_info.depth && i < 16; i++) { snprintf(b, sizeof(b), " 0x%08x", (unsigned)s->exc_bt_info.bt[i]); cache += b; }
+    if (s->exc_bt_info.corrupted) cache += " (corrotto)";
+    cache += " elf ";
+    for (int i = 0; i < 4; i++) { snprintf(b, sizeof(b), "%02x", s->app_elf_sha256[i]); cache += b; }
+  }
+  free(s);
+  return cache;
 }
 
 String aggLeggiVersioneUnaVolta() {
@@ -3106,15 +3142,6 @@ String cmdPid(String v) {
   return esito(true, pidOn ? String("PID attivo: la potenza della stufa viene dosata sul termometro della stanza.") : String("PID spento: torna il vecchio acceso/spento."));
 }
 
-String cmdBlocco(String v) {
-  v.trim(); v.toLowerCase();
-  if (v.isEmpty()) return millBlocco < 0 ? String("Blocco bambini: stato non ancora letto.") : String("Blocco bambini ") + (millBlocco ? "attivo." : "spento.");
-  if (v != "on" && v != "off") return esito(false, "Valore non valido: usa on o off.");
-  if (!millImpostaBlocco(v == "on")) return esito(false, "La stufa Mill non risponde: blocco non cambiato.");
-  mqStatoCambiato = true;
-  return esito(true, millBlocco ? "Blocco bambini attivo: i tasti della stufa sono bloccati." : "Blocco bambini spento.");
-}
-
 String cmdPotenzaMax(const String &v) {
   float x;
   if (!leggiNumero(v, x) || x < 20 || x > 100) return esito(false, "Valore non valido: usa una percentuale tra 20 e 100.");
@@ -3131,7 +3158,6 @@ String testoCasa() {
   if (pausaLimiteAttiva()) s += "\nSTUFA IN PAUSA PER POTENZA dalle " + limDaOra;
   else if (limRidottaOn) s += "\nStufa ridotta al " + String(LIM_RIDOTTA) + " % per potenza dalle " + limDaOra;
   s += "\nStufa: " + String(stufaWOra()) + " W, potenza massima " + String(millPotPct >= 0 ? millPotPct : potNormale) + " %";
-  if (millBlocco == 1) s += ", blocco bambini attivo";
   s += pidOn ? (pidUsato ? "\nRegolazione: PID, potenza " + String(pidPct) + " %" : String("\nRegolazione: PID (in attesa)")) : String("\nRegolazione: acceso/spento");
   if (tempRiserva) s += "\nTermometro di riserva: temperatura della Mill " + String(millTemp, 1) + " °C";
   return s;
@@ -3277,7 +3303,6 @@ void paginaHome() {
       h += "<br>Casa: <b>" + (casaValida() ? String(casaW) + " W" : String("--")) + "</b> &middot; limite " +
            (limiteOn ? String(sogliaW) + "/" + String(rientroW) + " W" : String("spento")) +
            (pausaLimiteAttiva() ? " &middot; <b>stufa in pausa per potenza</b> dalle " + limDaOra : String());
-    if (inVacanza()) h += "<br><b>Vacanza</b> fino al " + dataIt(vacanzaFino) + ": antigelo " + String(antigelo, 1) + "&deg;";
     if (anticipoInCorso)
       h += "<br><b>Avvio anticipato</b>: gi&agrave; a " + String(tempModo(anticipoModo), 1) + "&deg; per " + nomeModo(anticipoModo) +
            " delle " + hhmm(anticipoOra);
@@ -3299,19 +3324,6 @@ void paginaHome() {
          "<span>Ieri</span><b>" + String(whIeri / 1000.0, 2) + " kWh &middot; " + String(whIeri / 1000.0 * prezzo, 2) + " &euro;</b>"
          "<span>Potenza ora</span><b>" + String(potenzaUtile, 0) + " W</b>"
          "<span>Velocit&agrave; di riscaldamento</span><b>" + String(velocita, 1) + " &deg;C/h</b></div></div>";
-    svuota(false);
-
-    // vacanza
-    h += "<form method='post' action='/vacanza' class='c'><h3>Vacanza</h3>";
-    if (vacanzaFino.length())
-      h += "<p style='margin:0'>Attiva fino al <b>" + dataIt(vacanzaFino) + "</b> compreso: solo antigelo " + String(antigelo, 1) + "&deg;.</p>";
-    else
-      h += "<small>Fino al giorno scelto (compreso) la stufa tiene solo l'antigelo (" + String(antigelo, 1) +
-           "&deg;), poi torna al programma da sola.</small>";
-    h += "<div class='r' style='margin-top:10px'><input type='date' name='d' value='" + vacanzaFino + "' min='" + oggiISO() +
-         "'><button>Imposta</button>";
-    if (vacanzaFino.length()) h += "<button class='sec' name='off' value='1'>Annulla</button>";
-    h += "</div></form>";
     svuota(false);
 
     // tre schede delle modalita', con le temperature modificabili
@@ -3356,7 +3368,7 @@ void paginaHome() {
     h += "</select><button class='sec'>Usa questo</button></div></form>";
     h += "<form method='post' action='/aggiorna'><button class='sec'>Aggiorna elenco termometri</button></form>";
     h += "<form method='post' action='/opzioni'><div class='op'>"
-         "<label>Antigelo in vacanza (&deg;C)</label><input type='number' name='antigelo' step='0.5' min='5' max='15' value='" + String(antigelo, 1) + "'>"
+         "<label>Antigelo con la stufa spenta (&deg;C)</label><input type='number' name='antigelo' step='0.5' min='5' max='15' value='" + String(antigelo, 1) + "'>"
          "<label>Avviso se la stanza scende sotto (&deg;C)</label><input type='number' name='allarme' step='0.5' min='0' max='25' value='" + String(allarmeMin, 1) + "'>"
          "<label>Prezzo energia (&euro;/kWh)</label><input type='number' name='prezzo' step='0.001' min='0' max='2' value='" + String(prezzo, 3) + "'>"
          "<label><input type='checkbox' name='ant'" + (anticipoOn ? " checked" : "") + "> Avvio anticipato</label><span></span>"
@@ -3453,12 +3465,6 @@ void setupWeb() {
     impostaAttivo(!attivo);
     redirectHome();
   });
-  server.on("/vacanza", HTTP_POST, []() {
-    String d = server.arg("d");
-    String r = server.hasArg("off") ? cmdVacanza("off") : d.length() ? cmdVacanza(d) : esito(false, "scegli il giorno di fine vacanza");
-    if (esitoOk) erroreRisolto("Impostazioni"); else segnalaErrore("Impostazioni", r);
-    redirectHome();
-  });
   server.on("/opzioni", HTTP_POST, []() {
     bool tutto = true;
     auto prova = [&tutto](const String &r) { if (!esitoOk) { tutto = false; segnalaErrore("Impostazioni", r); } };
@@ -3541,7 +3547,7 @@ void setup() {
   tgOwner = prefs.isKey("tgOwner") ? prefs.getString("tgOwner", "") : "";
   if (!attivo) stato = MANUALE;
   antigelo = prefs.getFloat("antig", 7.0);
-  vacanzaFino = prefs.isKey("vac") ? prefs.getString("vac", "") : "";
+  if (prefs.isKey("vac")) prefs.remove("vac");   // r18: vacanza tolta
   anticipoOn = prefs.getBool("antic", true);
   finestraOn = prefs.getBool("finOn", true);
   prezzo = prefs.getFloat("prezzo", 0.33);
@@ -3642,6 +3648,7 @@ int avvioTentativi = 0;
 void loop() {
   esp_task_wdt_reset();
   server.handleClient();
+  posizioneLoop();
   if (otaPass.length()) ArduinoOTA.handle();
   riavvioLoop();
   bool wifiOk = WiFi.status() == WL_CONNECTED;
